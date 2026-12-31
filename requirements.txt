@@ -3,7 +3,16 @@ pydantic>=2.7,<3.0
 python-dotenv>=1.0,<2.0
 supabase>=2.4,<3.0
 playwright>=1.52,<2.0
-opencv-python-headless>=4.10,<5.0
+# contrib y no headless: es el que exige mediapipe. Con los dos instalados
+# comparten la carpeta cv2 y gana uno al azar. <5.0: OpenCV 5 ya no trae
+# los clasificadores de cara.
+opencv-contrib-python>=4.10,<5.0; sys_platform != "darwin" or platform_machine != "x86_64"
+# Mac Intel se queda en 4.12: desde 4.13 el paquete Intel ya no trae FFmpeg
+# (no lee ni escribe los videos) y exige macOS 14.
+opencv-contrib-python>=4.10,<4.13; sys_platform == "darwin" and platform_machine == "x86_64"
+# Filtro de ojos cerrados en las fotos de video (opcional en ejecucion).
+# No hay mediapipe 1.x para Mac Intel: ahi el filtro se salta solo.
+mediapipe>=1.2,<2.0; sys_platform != "darwin" or platform_machine != "x86_64"
 google-api-python-client>=2.140,<3.0
 google-auth>=2.30,<3.0
 google-auth-oauthlib>=1.2,<2.0

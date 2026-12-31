@@ -10,13 +10,12 @@ import unicodedata
 
 from automation.base_site import BaseSite, ProgressCallback
 from automation.browser_manager import BrowserManager
-from automation.engines.extension import ExtensionFlowEngine, ExtensionPhaseDecider
 from automation.flow_context import ActiveFlowContext, resolve_live_flow_context, should_ignore_frame
 from core.models import LocalConfig, ProcessExecutionRequest, ReservedPhoto, SiteExecutionResult
 from services.process_photo_service import ProcessPhotoService
 
 from playwright.sync_api import Locator, Page
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _TIME_RANGE_RE = re.compile(
@@ -58,6 +57,18 @@ class ParipeSelectors:
         "telefono o contrasena incorrectos",
         "teléfono o contraseña incorrectos",
         "error al iniciar sesion",
+        "incorrect password",
+        "wrong password",
+        "invalid password",
+        "invalid credentials",
+        "incorrect credentials",
+        "incorrect phone or password",
+        "invalid phone or password",
+        "senha incorreta",
+        "senha invalida",
+        "credenciais incorretas",
+        "credenciais invalidas",
+        "telefone ou senha incorretos",
     )
     dashboard_texts: tuple[str, ...] = (
         "Cuenta prestada",
@@ -206,6 +217,10 @@ class ParipeSelectors:
         "fallo",
         "intenta de nuevo",
         "no pudimos",
+        "tente novamente",
+        "try again",
+        "erro ao",
+        "failed to",
     )
 
 
@@ -219,8 +234,12 @@ class ParipeActionSpec:
 
 
 class ParipeFlowError(RuntimeError):
-    def __init__(self, phase: str, message: str, *, final_status: str = "failed") -> None:
+    def __init__(
+        self, phase: str, message: str, *, final_status: str = "failed", explicito_del_sitio: bool = False
+    ) -> None:
         super().__init__(message)
+        # El sitio dijo que fallo: tras el click final sigue siendo un fallo.
+        self.explicito_del_sitio = explicito_del_sitio
         self.phase = phase
         self.message = message
         self.final_status = final_status
@@ -233,6 +252,10 @@ class BackgroundPhotoPreparation:
     reserved_photo: ReservedPhoto | None = None
     error: Exception | None = None
     consumed: bool = False
+    # La corrida dejo de esperarla: el hilo libera lo que reserve. Con candado
+    # porque el hilo puede terminar justo mientras se abandona.
+    abandoned: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class ParipeSite(BaseSite):
@@ -280,6 +303,9 @@ class ParipeSite(BaseSite):
         self._latest_block_snapshot_text = ""
         self._final_result_already_detected = False
 
+    # Tope para esperar al hilo que reserva la foto (la v2 usa el de su mixin).
+    BACKGROUND_PHOTO_WAIT_TIMEOUT_S = 60.0
+
     def clone_for_run(self) -> ParipeSite:
         return ParipeSite(
             selectors=self._selectors,
@@ -299,11 +325,14 @@ class ParipeSite(BaseSite):
         self._final_submit_done_by_detector = False
         self._latest_block_snapshot_text = ""
         self._final_result_already_detected = False
+        self._selfie_retries_hechos = 0
+        self._deepfake_activado = False
         self._reset_flow_state_detector_debug()
 
     def _record_timeline_event(self, event: str, **payload: object) -> None:
         if self._should_skip_timeline_event(event, payload):
             return
+        payload = self._sin_token(payload)
         self._process_timeline.append(
             {
                 "event": event,
@@ -425,6 +454,7 @@ class ParipeSite(BaseSite):
         )
 
     def _mark_phase_timing(self, event: str, **payload: object) -> None:
+        payload = self._sin_token(payload)
         with self._timing_lock:
             now = monotonic()
             if self._timing_started_at is None:
@@ -522,6 +552,9 @@ class ParipeSite(BaseSite):
         payload.update(self._build_common_run_stats_payload())
         return payload
 
+    def _error_boton_no_pulsable(self) -> Exception:
+        return ParipeFlowError("final_submit", self.MENSAJE_BOTON_NO_PULSABLE)
+
     def _start_background_photo_preparation(
         self,
         *,
@@ -537,7 +570,13 @@ class ParipeSite(BaseSite):
             try:
                 self._mark_phase_timing("photo_prepare_started", process_id=process_id, source="background")
                 self._record_run_stat("photo_prepare_started", process_id=process_id, source="background")
-                preparation.reserved_photo = self._photo_service.reserve_photo(process_id=process_id)
+                photo = self._photo_service.reserve_photo(process_id=process_id)
+                with preparation.lock:
+                    preparation.reserved_photo = photo
+                    abandonada = preparation.abandoned
+                if abandonada:
+                    self._cleanup_reserved_photo(photo, uploaded=False)
+                    return
                 self._mark_phase_timing(
                     "photo_prepare_done",
                     process_id=process_id,
@@ -588,7 +627,9 @@ class ParipeSite(BaseSite):
             self.emit_progress(progress_callback, phase="photo_prepare", message="esperando future de foto existente")
             self._mark_phase_timing("photo_future_wait_started", process_id=process_id)
             self._record_run_stat("photo_future_wait_started", process_id=process_id)
-            preparation.ready_event.wait()
+            llego = preparation.ready_event.wait(timeout=self.BACKGROUND_PHOTO_WAIT_TIMEOUT_S)
+            if not llego and self._abandonar_preparacion(preparation):
+                raise ParipeFlowError("photo_upload", "La preparacion de la foto no respondio a tiempo.")
             self._mark_phase_timing("photo_future_wait_done", process_id=process_id)
             self._record_run_stat("photo_future_wait_done", process_id=process_id)
         if preparation.error is not None:
@@ -610,13 +651,27 @@ class ParipeSite(BaseSite):
         # worker reservaba la foto despues y nadie volvia a verla.
         reserved_photo = self._settle_background_photo(preparation)
         if reserved_photo is None:
-            return
+            if preparation is None or preparation.consumed or self._abandonar_preparacion(preparation):
+                return
+            reserved_photo = preparation.reserved_photo
+            if reserved_photo is None:
+                return
         # Reservada en segundo plano y nunca subida: vuelve al pool.
         self._cleanup_reserved_photo(
             reserved_photo,
             uploaded=False,
             progress_callback=progress_callback,
         )
+
+    def _abandonar_preparacion(self, preparation: BackgroundPhotoPreparation) -> bool:
+        """True si quedo abandonada; False si el hilo ya habia entregado algo."""
+
+        with getattr(preparation, "lock", None) or nullcontext():
+            if preparation.reserved_photo is not None or preparation.error is not None:
+                return False
+            preparation.abandoned = True
+            preparation.consumed = True
+            return True
 
     def _owner_selfie_upload_path(self, request: ProcessExecutionRequest) -> Path | None:
         if not request.owner_selfie_enabled:
@@ -726,6 +781,9 @@ class ParipeSite(BaseSite):
                     "Instantáneas",
                     "Instantaneo",
                     "Instantaneas",
+                    "Oferta instantánea",
+                    "Oferta instantânea",
+                    "Instant offer",
                     "I'm here instant offers",
                     "I've arrived instant",
                     "Instant offers",
@@ -753,7 +811,10 @@ class ParipeSite(BaseSite):
                 ("He llegado", "I'm here", "I've arrived", "I arrived", "Eu cheguei", "Cheguei"),
                 ("he llegado", "i'm here", "i've arrived", "i arrived", "eu cheguei", "cheguei"),
                 (("he llegado", "i'm here", "i've arrived", "i arrived", "eu cheguei", "cheguei"),),
-                ("instantaneas", "instantaneo", "instant", "offers", "selfie", "ruta", "route", "rota"),
+                (
+                    "instantaneas", "instantaneo", "instant", "offers", "selfie", "ruta", "route", "rota",
+                    *self._AUTO_HE_LLEGADO,
+                ),
             ),
             ParipeActionSpec(
                 "Selfie en ruta",
@@ -826,34 +887,7 @@ class ParipeSite(BaseSite):
             progress_callback=progress_callback,
         )
 
-    def execute_extension(
-        self,
-        request: ProcessExecutionRequest,
-        *,
-        local_config: LocalConfig,
-        progress_callback: ProgressCallback | None = None,
-    ) -> SiteExecutionResult:
-        normalized_request = request.model_copy(update={"execution_mode": "extension"})
-        return self._execute_extension(
-            normalized_request,
-            local_config=local_config,
-            progress_callback=progress_callback,
-        )
-
     def _execute_traditional(
-        self,
-        request: ProcessExecutionRequest,
-        *,
-        local_config: LocalConfig,
-        progress_callback: ProgressCallback | None = None,
-    ) -> SiteExecutionResult:
-        return self._execute_pipeline(
-            request,
-            local_config=local_config,
-            progress_callback=progress_callback,
-        )
-
-    def _execute_extension(
         self,
         request: ProcessExecutionRequest,
         *,
@@ -878,22 +912,18 @@ class ParipeSite(BaseSite):
         self._mark_phase_timing("process_started", process_id=getattr(request, "process_id", None))
         self._record_run_stat("process_started", process_id=getattr(request, "process_id", None))
         self._photo_service.validate_atomic_reservation_support()
-        extension_engine_requested = self._use_extension_engine(local_config, request)
-        extension_strict = str(request.execution_mode or "").strip().lower() == "extension"
-        self._mark_phase_timing("browser_open_started", engine="extension" if extension_engine_requested else "traditional")
-        self._record_run_stat("browser_open_started", engine="extension" if extension_engine_requested else "traditional")
+        self._mark_phase_timing("browser_open_started", engine="traditional")
+        self._record_run_stat("browser_open_started", engine="traditional")
         session = self._browser_manager.open_clean_session(
             keep_open=local_config.keep_browser_open,
-            enable_extension=extension_engine_requested,
-            extension_overlay=local_config.browser_extension_overlay,
             window_size=(
                 local_config.browser_window_width,
                 local_config.browser_window_height,
             ),
             zoom_percent=local_config.browser_zoom_percent,
         )
-        self._mark_phase_timing("browser_open_done", extension_loaded=session.extension_loaded)
-        self._record_run_stat("browser_open_done", extension_loaded=session.extension_loaded)
+        self._mark_phase_timing("browser_open_done")
+        self._record_run_stat("browser_open_done")
         reserved_photo: ReservedPhoto | None = None
         prepared_photo: BackgroundPhotoPreparation | None = None
         selfie_retry_count = 0
@@ -921,26 +951,8 @@ class ParipeSite(BaseSite):
             self.emit_progress(
                 progress_callback,
                 phase="engine",
-                message=f"Motor de flujo activo: {'Extensión' if extension_engine_requested else 'Tradicional'}.",
+                message="Motor de flujo activo: Tradicional.",
             )
-            if extension_engine_requested and not session.extension_loaded:
-                self.emit_progress(
-                    progress_callback,
-                    phase="engine",
-                    message="La extensión no quedó cargada. Fallback automático al flujo tradicional.",
-                )
-            elif extension_engine_requested:
-                self.emit_progress(
-                    progress_callback,
-                    phase="engine",
-                    message="Extensión cargada. Se usarán señales publicadas para acelerar detección de fases cuando estén disponibles.",
-                )
-            if extension_engine_requested:
-                self.emit_progress(
-                    progress_callback,
-                    phase="engine",
-                    message="sesion previa limpiada. contexto nuevo listo",
-                )
             self.emit_progress(progress_callback, phase="login", message="Abriendo paripe.io/login...")
             self._mark_phase_timing("login_started", url=self._ENTRY_URL)
             self._record_run_stat("login_started", url=self._ENTRY_URL)
@@ -949,7 +961,6 @@ class ParipeSite(BaseSite):
             self._record_timeline_event("session_state_cleared", **cleanup_report)
             self.emit_progress(progress_callback, phase="login", message="estado de sesión limpiado")
             self.emit_progress(progress_callback, phase="login", message="login limpio confirmado")
-            self._capture_extension_debug_if_useful(session, page=page, note="login_page_opened")
             self._perform_login(
                 page,
                 request=request,
@@ -958,13 +969,11 @@ class ParipeSite(BaseSite):
             )
             self._mark_phase_timing("login_done", url=page.url)
             self._record_run_stat("login_done", url=page.url)
-            self._capture_extension_debug_if_useful(session, page=page, note="login_completed")
             self.emit_progress(
                 progress_callback,
                 phase="account_selection",
                 message="Validacion de cuenta omitida. Continuando directo al flujo.",
             )
-            self._capture_extension_debug_if_useful(session, page=page, note="account_selection_skipped")
             owner_selfie_path = self._owner_selfie_upload_path(request)
             prepared_photo = None
             if owner_selfie_path is None:
@@ -977,6 +986,7 @@ class ParipeSite(BaseSite):
                 self._record_run_stat("owner_selfie_primary_upload_enabled", path=str(owner_selfie_path))
                 self.emit_progress(progress_callback, phase="photo_prepare", message="Selfie titular activa: se usara esa foto en el input principal.")
 
+            self._despejar_avisos_del_panel(page)
             # El selector cuenta prestada/propia esta en el panel, antes de
             # cualquier accion. El proceso solo va bien con "Cuenta prestada".
             # Aqui se le da tiempo a aparecer: acabamos de entrar y el panel
@@ -993,7 +1003,6 @@ class ParipeSite(BaseSite):
             self._click_initial_action(page, request.action_name, timeout_ms=action_timeout_ms)
             self._mark_phase_timing("initial_action_clicked", action=action_spec.ui_name, url=page.url)
             self._record_run_stat("initial_action_clicked", action=action_spec.ui_name, url=page.url)
-            self._capture_extension_debug_if_useful(session, page=page, note="initial_action_clicked")
             self.emit_progress(progress_callback, phase="initial_action", message="Accion inicial presionada.")
             self._mark_phase_timing("iframe_wait_started", source="photo_phase")
             selfie_dialog = self._wait_for_photo_phase(
@@ -1001,13 +1010,11 @@ class ParipeSite(BaseSite):
                 progress_callback=progress_callback,
                 timeout_ms=max(action_timeout_ms, self._POST_ACTION_WAIT_MS),
                 session=session,
-                extension_assisted=extension_engine_requested and session.extension_loaded,
-                extension_strict=extension_strict,
+                action_name=request.action_name,
             )
             self._set_active_flow_context(selfie_dialog, page=page, source="photo_phase_detected")
             self._mark_phase_timing("iframe_detected", source="photo_phase", url=page.url)
             self._record_run_stat("iframe_detected", source="photo_phase", url=page.url)
-            self._capture_extension_debug_if_useful(session, page=page, note="photo_phase_detected")
             self._record_timeline_event("photo_phase_detected", url=page.url)
             details_context, reserved_photo, selfie_retry_count, deepfakescore_activated = self._complete_selfie_until_block(
                 page,
@@ -1020,8 +1027,6 @@ class ParipeSite(BaseSite):
                 prepared_photo=prepared_photo,
                 owner_selfie_path=owner_selfie_path,
                 session=session,
-                extension_assisted=extension_engine_requested and session.extension_loaded,
-                extension_strict=extension_strict,
             )
             block_ready_at = monotonic()
             payment = station = schedule = duration = "N/A"
@@ -1038,7 +1043,6 @@ class ParipeSite(BaseSite):
                 self._set_active_flow_context(details_context, page=page, source="block_context_ready")
                 if not self._final_submit_resolved():
                     self._observe_flow_state(details_context, page, "block_context_ready")
-                    self._capture_extension_debug_if_useful(session, page=page, note="block_ready_after_selfie")
                     self._record_timeline_event("block_read_ready", url=page.url)
                 active_context = self._get_active_flow_context(page)
                 fast_snapshot = (
@@ -1117,8 +1121,6 @@ class ParipeSite(BaseSite):
                         timeout_ms=min(action_timeout_ms, 1_000),
                         progress_callback=progress_callback,
                         session=session,
-                        extension_assisted=extension_engine_requested and session.extension_loaded,
-                        extension_strict=extension_strict,
                     )
                     final_submit_already_clicked = self._final_submit_resolved()
                 if final_submit_already_clicked:
@@ -1136,7 +1138,6 @@ class ParipeSite(BaseSite):
                 phase="final_submit",
                 message=f"Tiempo block_read -> click final: {click_elapsed_ms} ms",
             )
-            self._capture_extension_debug_if_useful(session, page=page, note="final_submit_clicked")
             self.emit_progress(progress_callback, phase="final_submit", message="Boton final He llegado presionado.")
             self.emit_progress(progress_callback, phase="final_result", message="Esperando confirmacion final...")
             self._ensure_final_result_started(page=page)
@@ -1153,8 +1154,6 @@ class ParipeSite(BaseSite):
                 reserved_photo_id=reserved_photo.photo_id if reserved_photo else None,
                 progress_callback=progress_callback,
                 session=session,
-                extension_assisted=extension_engine_requested and session.extension_loaded,
-                extension_strict=extension_strict,
             )
             self._ensure_final_result_done(result=result, page=page)
             if result.success and bool(getattr(self, "_final_result_already_detected", False)):
@@ -1171,7 +1170,7 @@ class ParipeSite(BaseSite):
                     url=page.url,
                 )
                 self._last_process_debug_export = {
-                    "last_url": page.url,
+                    "last_url": self._sin_token(page.url),
                     "final_status": result.final_status,
                     "success": result.success,
                     "timing_summary": self._build_timing_summary(),
@@ -1182,7 +1181,6 @@ class ParipeSite(BaseSite):
                 self._record_run_stat("process_finished", success=result.success, final_status=result.final_status)
                 self._emit_timing_summary(progress_callback)
                 return result
-            self._capture_extension_debug_if_useful(session, page=page, note="final_result_detected")
             self._observe_flow_state(details_context, page, "final_result_detected")
             self._record_timeline_event(
                 "final_result_detected",
@@ -1203,7 +1201,7 @@ class ParipeSite(BaseSite):
                 url=page.url,
             )
             self._last_process_debug_export = {
-                "last_url": page.url,
+                "last_url": self._sin_token(page.url),
                 "final_status": result.final_status,
                 "success": result.success,
                 "timing_summary": self._build_timing_summary(),
@@ -1215,33 +1213,34 @@ class ParipeSite(BaseSite):
             self._emit_timing_summary(progress_callback)
             return result
         except ParipeFlowError as exc:
-            self._observe_flow_state(self._get_active_flow_context(page) or page, page, f"error:{exc.phase}")
-            self._mark_phase_timing("process_finished", success=False, final_status=exc.final_status, phase=exc.phase)
-            self._record_run_stat("process_finished", success=False, final_status=exc.final_status, phase=exc.phase)
-            self._emit_timing_summary(progress_callback)
-            return SiteExecutionResult(
-                success=False,
-                message=exc.message,
-                final_status=exc.final_status,
-                phase=exc.phase,
-                selfie_retry_count=selfie_retry_count,
-                deepfakescore_activated=deepfakescore_activated,
-                reserved_photo_id=reserved_photo.photo_id if reserved_photo else None,
-            )
+            dispatched = self._final_submit_resolved()
+            # Cancelada sin click final: ProcessService la cierra como "cancelled".
+            if self._is_cancel_requested() and not dispatched:
+                raise
+            extra = self._contadores_de_la_corrida(selfie_retry_count, deepfakescore_activated, reserved_photo)
+            if dispatched and exc.final_status != "unconfirmed" and not exc.explicito_del_sitio:
+                result = self._resultado_tras_clic_final(exc, **extra)
+            else:
+                result = SiteExecutionResult(
+                    success=False, message=exc.message, final_status=exc.final_status, phase=exc.phase, **extra
+                )
+            return self._cerrar_corrida_fallida(page, result, f"error:{result.phase}", progress_callback)
         except Exception as exc:
-            self._observe_flow_state(self._get_active_flow_context(page) or page, page, "error:unexpected")
-            self._mark_phase_timing("process_finished", success=False, final_status="failed", phase="unexpected")
-            self._record_run_stat("process_finished", success=False, final_status="failed", phase="unexpected")
-            self._emit_timing_summary(progress_callback)
-            return SiteExecutionResult(
-                success=False,
-                message=f"Fallo en flujo real de paripe.io: {exc}",
-                final_status="failed",
-                phase="unexpected",
-                selfie_retry_count=selfie_retry_count,
-                deepfakescore_activated=deepfakescore_activated,
-                reserved_photo_id=reserved_photo.photo_id if reserved_photo else None,
-            )
+            dispatched = self._final_submit_resolved()
+            if self._is_cancel_requested() and not dispatched:
+                raise
+            extra = self._contadores_de_la_corrida(selfie_retry_count, deepfakescore_activated, reserved_photo)
+            if dispatched:
+                result = self._resultado_tras_clic_final(exc, **extra)
+            else:
+                result = SiteExecutionResult(
+                    success=False,
+                    message=f"Fallo en flujo real de paripe.io: {self._sin_token(str(exc))}",
+                    final_status="failed",
+                    phase="unexpected",
+                    **extra,
+                )
+            return self._cerrar_corrida_fallida(page, result, "error:unexpected", progress_callback)
         finally:
             try:
                 with suppress(Exception):
@@ -1261,6 +1260,51 @@ class ParipeSite(BaseSite):
                     )
             finally:
                 session.close()
+
+    def _contadores_de_la_corrida(
+        self, selfie_retry_count: int, deepfakescore_activated: bool, reserved_photo: ReservedPhoto | None
+    ) -> dict[str, object]:
+        # Si el bucle de selfie salio lanzando, sus contadores no volvieron.
+        retries = max(selfie_retry_count, self._selfie_retries_hechos)
+        return {
+            "selfie_retry_count": retries,
+            "deepfakescore_retries": retries,
+            "deepfakescore_activated": deepfakescore_activated or self._deepfake_activado,
+            "reserved_photo_id": reserved_photo.photo_id if reserved_photo else None,
+        }
+
+    def _resultado_tras_clic_final(self, exc: Exception, **extra: object) -> SiteExecutionResult:
+        """El clic ya salio: ni fallo ni exito, hay que mirar el sitio."""
+
+        if self._is_cancel_requested():
+            motivo = "la corrida se cancelo antes de ver la confirmacion"
+        else:
+            motivo = f"se perdio el seguimiento del resultado ({self._sin_token(str(exc))})"
+        return SiteExecutionResult(
+            success=False,
+            message=(
+                f"Resultado no confirmado: se presiono 'He llegado' en paripe.io y {motivo}. "
+                "El bloque PUEDE haberse tomado: revisalo en el sitio antes de reintentar."
+            ),
+            final_status="unconfirmed",
+            phase="final_result",
+            **extra,
+        )
+
+    def _cerrar_corrida_fallida(
+        self,
+        page: Page,
+        result: SiteExecutionResult,
+        source: str,
+        progress_callback: ProgressCallback | None,
+    ) -> SiteExecutionResult:
+        # Con la pagina ya cerrada, observarla no puede tapar el resultado.
+        with suppress(Exception):
+            self._observe_flow_state(self._get_active_flow_context(page) or page, page, source)
+        self._mark_phase_timing("process_finished", success=False, final_status=result.final_status, phase=result.phase)
+        self._record_run_stat("process_finished", success=False, final_status=result.final_status, phase=result.phase)
+        self._emit_timing_summary(progress_callback)
+        return result
 
     def _open_login(self, page: Page, *, timeout_ms: int) -> None:
         def _navigate_to_login_defensively() -> None:
@@ -1334,32 +1378,61 @@ class ParipeSite(BaseSite):
 
 
 
+    def _repetir_accion_inicial(self, page: Page, action_name: str) -> bool:
+        """Vuelve a pulsar la accion si el primer click se perdio en un aviso.
+
+        Solo sin ningun dialogo abierto y con un click normal, nunca forzado:
+        este boton unicamente abre el dialogo de la selfie.
+        """
+
+        if self._hay_dialogo_abierto(page):
+            return False
+        boton, puntos, _textos = self._buscar_boton_de_accion(page, self._get_action_spec(action_name))
+        if boton is None or puntos < 80:
+            return False
+        try:
+            boton.click(timeout=2_000)
+        except Exception:  # noqa: BLE001 - se reintenta en la siguiente vuelta
+            return False
+        self._record_timeline_event("accion_inicial_repetida", action=action_name)
+        self._record_run_stat("accion_inicial_repetida", action=action_name)
+        return True
+
+    def _buscar_boton_de_accion(
+        self, page: Page, action_spec: ParipeActionSpec
+    ) -> tuple[Locator | None, int, list[str]]:
+        buttons = page.locator("body").first.locator("button, [role='button'], a")
+        best_button: Locator | None = None
+        best_score = best_length = 0
+        textos: list[str] = []
+        try:
+            count = buttons.count()
+        except Exception:
+            count = 0
+        for index in range(count):
+            button = buttons.nth(index)
+            if not self._locator_is_clickable_candidate(button):
+                continue
+            text = (self._safe_text(button) or "").strip()
+            if text:
+                textos.append(text)
+            score = self._score_action_match(text, action_spec)
+            # A igualdad de puntos gana el texto mas corto: una tarjeta que
+            # explica la accion tambien la nombra.
+            if score > best_score or (score == best_score and score > 0 and len(text) < best_length):
+                best_button, best_score, best_length = button, score, len(text)
+        return best_button, best_score, textos
+
     def _click_initial_action(self, page: Page, action_name: str, *, timeout_ms: int) -> None:
         action_spec = self._get_action_spec(action_name)
-        buttons = page.locator("body").first.locator("button, [role='button'], a")
         deadline = monotonic() + (timeout_ms / 1000)
         best_button: Locator | None = None
         best_score = 0
         last_seen_texts: list[str] = []
         while monotonic() < deadline:
-            try:
-                count = buttons.count()
-            except Exception:
-                count = 0
-            for index in range(count):
-                button = buttons.nth(index)
-                try:
-                    if not self._locator_is_clickable_candidate(button):
-                        continue
-                except Exception:
-                    continue
-                text = self._safe_text(button)
-                if text:
-                    last_seen_texts.append(text.strip())
-                score = self._score_action_match(text, action_spec)
-                if score > best_score:
-                    best_score = score
-                    best_button = button
+            self._raise_if_cancelled()
+            self._despejar_avisos_del_panel(page)
+            best_button, best_score, last_seen_texts = self._buscar_boton_de_accion(page, action_spec)
             if best_button is not None and best_score >= 80:
                 self._click_locator_resilient(
                     best_button,
@@ -1423,6 +1496,7 @@ class ParipeSite(BaseSite):
                     const norm = (value) => (value || "")
                         .normalize("NFD")
                         .replace(/[\\u0300-\\u036f]/g, "")
+                        .replace(/[\\u2018\\u2019\\u02bc]/g, "'")
                         .replace(/\\s+/g, " ")
                         .trim()
                         .toLowerCase();
@@ -1467,14 +1541,22 @@ class ParipeSite(BaseSite):
                 continue
             try:
                 dialogs = root.locator(self._selectors.selfie_dialog)
-                contexts = [dialogs.nth(index) for index in range(dialogs.count() - 1, -1, -1)]
-                contexts.append(root.locator("body").first)
+                dialog_contexts = [dialogs.nth(index) for index in range(dialogs.count() - 1, -1, -1)]
+                contexts = [*dialog_contexts, root.locator("body").first]
             except Exception:
                 continue
             for context in contexts:
                 if self._find_fast_text_button(context, labels) is not None:
                     return context
                 if self._dialog_has_file_input(context):
+                    return context
+                # El dialogo del propietario se abre con "Enviar enlace al
+                # dueno" desplegado: no hay ni "Continuar con selfie" ni input.
+                # Sin esto la espera no lo reconocia y se quedaba parada
+                # delante de el hasta agotar el plazo (diagnostico 2026-11-20).
+                if context in dialog_contexts and self._normalized_contains_any(
+                    self._safe_normalized_text(context), self._titulos_del_propietario()
+                ):
                     return context
         return None
 
@@ -1498,9 +1580,10 @@ class ParipeSite(BaseSite):
         progress_callback: ProgressCallback | None,
         timeout_ms: int,
         session=None,
-        extension_assisted: bool = False,
-        extension_strict: bool = False,
+        action_name: str | None = None,
     ) -> Locator:
+        repeticiones = 0
+        repetir_desde = monotonic() + self._REPETIR_ACCION_TRAS_S
         minimum_deadline = monotonic() + (max(timeout_ms, self._POST_ACTION_WAIT_MS) / 1000)
         hard_deadline = monotonic() + (max(timeout_ms, self._POST_ACTION_MAX_WAIT_MS) / 1000)
         last_dom_signature = ""
@@ -1514,11 +1597,23 @@ class ParipeSite(BaseSite):
         resolution_logged = False
         while monotonic() < hard_deadline:
             self._raise_if_cancelled()
-            if not extension_strict:
-                ready_dialog = self._find_pre_selfie_context_now(page)
-                if ready_dialog is not None:
-                    self._record_engine_resolution(session, None, phase="selfie_stage", source="polling tradicional", note="pre_selfie_ready")
-                    return ready_dialog
+            if self._cerrar_dialogos_ajenos(page, momento="espera_foto"):
+                # Un aviso abierto se traga el click de la accion: si habia
+                # uno, no se espera para repetirlo.
+                repetir_desde = monotonic()
+            ready_dialog = self._find_pre_selfie_context_now(page)
+            if ready_dialog is not None:
+                self._record_engine_resolution(session, None, phase="selfie_stage", source="polling tradicional", note="pre_selfie_ready")
+                return ready_dialog
+            if (
+                action_name
+                and repeticiones < self._MAX_REPETICIONES_DE_ACCION
+                and monotonic() >= repetir_desde + self._REPETIR_ACCION_TRAS_S
+                and self._cerrar_dialogos_ajenos(page, momento="espera_foto_atascada", antes_de_empezar=True)
+            ):
+                # Lleva rato delante y no es ninguna pantalla conocida del
+                # flujo: es un aviso nuevo. Se cierra y se repite la accion.
+                repetir_desde = monotonic()
             if not waiting_reported:
                 self.emit_progress(
                     progress_callback,
@@ -1526,29 +1621,6 @@ class ParipeSite(BaseSite):
                     message="Esperando fase de carga de foto...",
                 )
                 waiting_reported = True
-            if extension_assisted:
-                extension_state = self._extension_state(session, page, note="wait_photo_phase")
-                extension_phase = self._extension_phase(extension_state)
-                if extension_state is not None and extension_phase in {"iframe_entry", "selfie_stage"}:
-                    dialog = self._find_photo_phase_dialog(page)
-                    if dialog is not None:
-                        self.emit_progress(
-                            progress_callback,
-                            phase="photo_upload",
-                            message=f"Extensión detectó fase {extension_state.get('phase')}. Revalidando selfie_stage con prioridad.",
-                        )
-                        self._record_engine_resolution(session, extension_state, phase=extension_phase, source="extension", note="photo_phase")
-                        self.emit_progress(progress_callback, phase="photo_upload", message=f"{extension_phase} resuelto por extensión")
-                        resolution_logged = True
-                        return dialog
-                elif extension_state is not None and self._extension_phase_action(extension_phase) != "unknown":
-                    dialog = self._find_photo_phase_dialog(page)
-                    self.emit_progress(
-                        progress_callback,
-                        phase="photo_upload",
-                        message=f"Extensión reporta fase actual {extension_phase}. Se evita esperar selfie_stage de forma rígida.",
-                    )
-                    return dialog or page.locator("body").first
             dom_signature = self._dom_signature(page)
             if dom_signature and dom_signature != last_dom_signature:
                 last_dom_signature = dom_signature
@@ -1585,12 +1657,6 @@ class ParipeSite(BaseSite):
                         )
                         continue_reported = True
                     if not resolution_logged:
-                        if extension_strict:
-                            raise self._build_extension_strict_error(
-                                phase="selfie_stage",
-                                reason="phase_unknown",
-                                state=self._extension_state(session, page, note="wait_photo_phase"),
-                            )
                         self._record_engine_resolution(session, None, phase="selfie_stage", source="polling tradicional", note="photo_phase")
                         self.emit_progress(progress_callback, phase="photo_upload", message="selfie_stage detectado por polling tradicional")
                         resolution_logged = True
@@ -1618,6 +1684,23 @@ class ParipeSite(BaseSite):
                         "photo_upload",
                         "Paripe.io mostro un error antes de habilitar la carga de foto.",
                     )
+            if (
+                action_name
+                and repeticiones < self._MAX_REPETICIONES_DE_ACCION
+                and monotonic() >= repetir_desde
+                and main_file_inputs == 0
+                and not main_has_continue
+                and self._repetir_accion_inicial(page, action_name)
+            ):
+                repeticiones += 1
+                self.emit_progress(
+                    progress_callback,
+                    phase="initial_action",
+                    message="El sitio no reacciono al primer click: accion inicial repetida.",
+                )
+                repetir_desde = monotonic() + self._REPETIR_ACCION_TRAS_S
+                minimum_deadline = max(minimum_deadline, monotonic() + self._POST_ACTION_WAIT_MS / 1000)
+                hard_deadline = max(hard_deadline, monotonic() + self._POST_ACTION_MAX_WAIT_MS / 1000)
             now = monotonic()
             dom_still_changing = (now - last_dom_change_at) < (self._DOM_STABLE_GRACE_MS / 1000)
             waiting_for_other_signal = (
@@ -1645,12 +1728,6 @@ class ParipeSite(BaseSite):
                         message="Continuar detectado en page principal.",
                     )
                 if not resolution_logged:
-                    if extension_strict:
-                        raise self._build_extension_strict_error(
-                            phase="selfie_stage",
-                            reason="phase_unknown",
-                            state=self._extension_state(session, page, note="wait_photo_phase"),
-                        )
                     self._record_engine_resolution(session, None, phase="selfie_stage", source="polling tradicional", note="photo_phase")
                     self.emit_progress(progress_callback, phase="photo_upload", message="selfie_stage detectado por polling tradicional")
                     resolution_logged = True
@@ -1831,6 +1908,45 @@ class ParipeSite(BaseSite):
             with suppress(Exception):
                 dialog.page.wait_for_timeout(self._PRE_SELFIE_POLL_MS)
 
+    def _continuar_tras_omitir(self, dialog: Locator, *, progress_callback: ProgressCallback | None) -> bool:
+        """Pulsa el boton que aparece tras omitir. False si no hay boton."""
+
+        etiquetas = (
+            self._selectors.self_owner_continue_texts
+            + self._selectors.continue_texts
+            + self._selectors.owner_verification_continue_texts
+        )
+        continue_button = self._esperar_boton_de_continuar(dialog, etiquetas)
+        self._capturar(
+            dialog,
+            "tras_omitir_verificacion",
+            hay_boton=continue_button is not None,
+        )
+        if continue_button is None:
+            continue_button = self._find_button_by_labels(dialog, etiquetas)
+        if continue_button is None:
+            continue_button = self._find_pre_selfie_text_candidate(dialog, etiquetas)
+        if continue_button is None:
+            return False
+
+        self.emit_progress(progress_callback, phase="account_selection", message="Verificacion del propietario detectada. Continuando con selfie propia...")
+        self._click_locator_fast_or_resilient(
+            continue_button,
+            phase="account_selection",
+            error_message="No se pudo presionar 'Continuar con selfie' dentro del flujo de paripe.io.",
+        )
+        return True
+
+    def _error_del_video(self, dialog: Locator) -> str | None:
+        """Texto del dialogo si muestra un error del sitio; None si sigue verificando."""
+
+        if self._looks_like_body_context(dialog):
+            return None
+        text = self._safe_normalized_text(dialog)
+        if "verificando" in text or "verifying" in text:
+            return None
+        return text if self._contiene_marcador(text, self._selectors.failure_markers) else None
+
     def _complete_owner_verification_selfie_step(
         self,
         dialog: Locator,
@@ -1856,47 +1972,64 @@ class ParipeSite(BaseSite):
         # elegido nada. Intentar omitir cuando no hay opciones contesta
         # "ausente" y sigue.
         self._capturar(dialog, "dialogo_del_propietario")
-        self._omitir_verificacion_del_propietario(dialog, progress_callback=progress_callback)
-        etiquetas = (
-            self._selectors.self_owner_continue_texts
-            + self._selectors.continue_texts
-            + self._selectors.owner_verification_continue_texts
-        )
-        continue_button = self._esperar_boton_de_continuar(dialog, etiquetas)
-        self._capturar(
-            dialog,
-            "tras_omitir_verificacion",
-            hay_boton=continue_button is not None,
-        )
-        if continue_button is None:
-            continue_button = self._find_button_by_labels(dialog, etiquetas)
-        if continue_button is None:
-            continue_button = self._find_pre_selfie_text_candidate(dialog, etiquetas)
-        if continue_button is None:
-            return dialog
+        # Primero la verificacion por video: si la cuenta ya tiene las 3
+        # selfies del dueno, su "Continuar" esta activo y se usa. Si no, se
+        # omite como siempre.
+        por_video = self._intentar_verificacion_por_video(dialog, progress_callback=progress_callback)
+        if not por_video:
+            self._omitir_verificacion_del_propietario(dialog, progress_callback=progress_callback)
+            if not self._continuar_tras_omitir(dialog, progress_callback=progress_callback):
+                return dialog
+        self._record_timeline_event("owner_verification_selfie_step_done", url=page.url, por_video=por_video)
+        self._record_run_stat("owner_verification_selfie_step_done", url=page.url, por_video=por_video)
 
-        self.emit_progress(progress_callback, phase="account_selection", message="Verificacion del propietario detectada. Continuando con selfie propia...")
-        self._click_locator_fast_or_resilient(
-            continue_button,
-            phase="account_selection",
-            error_message="No se pudo presionar 'Continuar con selfie' dentro del flujo de paripe.io.",
+        espera_ms = (
+            self.ESPERA_TRAS_VIDEO_MS if por_video else min(max(timeout_ms, 8_000), 15_000)
         )
-        self._record_timeline_event("owner_verification_selfie_step_done", url=page.url)
-        self._record_run_stat("owner_verification_selfie_step_done", url=page.url)
-
-        deadline = monotonic() + (min(max(timeout_ms, 8_000), 15_000) / 1000)
+        empezo = monotonic()
+        deadline = empezo + espera_ms / 1000
+        ultimo_aviso = empezo
         current_dialog = dialog
+        errores_seguidos = 0
         while monotonic() < deadline:
             self._raise_if_cancelled()
             current_dialog = self._resolve_pre_selfie_transition_dialog(page, current_dialog)
             if self._dialog_has_file_input(current_dialog) or self._count_main_page_file_inputs(page) > 0:
                 self._set_active_flow_context(current_dialog, page=page, source="owner_verification_selfie_step")
                 self.emit_progress(progress_callback, phase="photo_upload", message="Input selfie habilitado despues de continuar con selfie.")
+                if por_video:
+                    self._anotar("verificacion_por_video_terminada", segundos=round(monotonic() - empezo, 1))
                 return current_dialog
-            page.wait_for_timeout(self._PRE_SELFIE_POLL_MS)
+            if por_video:
+                error_text = self._error_del_video(current_dialog)
+                errores_seguidos = errores_seguidos + 1 if error_text else 0
+                if errores_seguidos >= 2:
+                    omitida = self._omitir_verificacion_del_propietario(current_dialog, progress_callback=progress_callback)
+                    if omitida in ("elegida", "ya_estaba") and self._continuar_tras_omitir(
+                        current_dialog, progress_callback=progress_callback
+                    ):
+                        por_video = False
+                        errores_seguidos = 0
+                        espera_ms = 15_000
+                        deadline = monotonic() + espera_ms / 1000
+                        continue
+                    raise ParipeFlowError(
+                        "photo_upload",
+                        f"La verificacion por video fallo en paripe.io: {error_text[:200]}",
+                    )
+                ultimo_aviso = self._mientras_verifica_el_video(
+                    page, empezo=empezo, ultimo_aviso=ultimo_aviso, progress_callback=progress_callback
+                )
+                page.wait_for_timeout(self.SONDEO_VIDEO_MS)
+            else:
+                page.wait_for_timeout(self._PRE_SELFIE_POLL_MS)
         raise ParipeFlowError(
             "photo_upload",
-            "Se eligio continuar con selfie, pero no aparecio el input de imagen.",
+            (
+                f"La verificacion por video no termino en {espera_ms // 60_000} minutos: no aparecio el input de la selfie."
+                if por_video
+                else "Se eligio continuar con selfie, pero no aparecio el input de imagen."
+            ),
         )
 
     def _find_pre_selfie_text_candidate(self, context: Locator, labels: tuple[str, ...]) -> Locator | None:
@@ -1940,63 +2073,36 @@ class ParipeSite(BaseSite):
         prepared_photo: BackgroundPhotoPreparation | None = None,
         owner_selfie_path: Path | None = None,
         session=None,
-        extension_assisted: bool = False,
-        extension_strict: bool = False,
     ) -> tuple[Locator, ReservedPhoto | None, int, bool]:
         deepfakescore_activated = False
         current_dialog = selfie_dialog
         attempt = 1
         while True:
-            self._raise_if_cancelled()
-            self._set_active_flow_context(current_dialog, page=page, source="selfie_attempt")
-            if extension_assisted:
-                extension_state = self._extension_state(session, page, note="dispatch_selfie_loop")
-                extension_phase = self._extension_phase(extension_state)
-                phase_action = self._extension_phase_action(extension_phase)
-                if phase_action in {"loading", "block", "final"}:
-                    self._record_engine_resolution(
-                        session,
-                        extension_state,
-                        phase=extension_phase,
-                        source="extension",
-                        note=f"dispatch:{extension_phase}",
-                    )
-                    self.emit_progress(
-                        progress_callback,
-                        phase="processing_after_continue" if phase_action == "loading" else "block_read",
-                        message=f"Extensión reporta fase actual {extension_phase}. Se omiten fases anteriores.",
-                    )
-                    if phase_action == "loading":
-                        details_context = self._wait_for_details_dialog(
-                            current_dialog,
-                            page,
-                            progress_callback=progress_callback,
-                            timeout_ms=block_wait_ms,
-                            continue_clicked_at=None,
-                            session=session,
-                            extension_assisted=extension_assisted,
-                            extension_strict=extension_strict,
-                        )
-                        return details_context, None, max(attempt - 1, 0), deepfakescore_activated
-                    block_context = self._resolve_block_context(current_dialog, page) or current_dialog
-                    return block_context, None, max(attempt - 1, 0), deepfakescore_activated
-            attempt_label = self._format_retry_attempt_label(attempt, max_selfie_retries)
-            self.emit_progress(progress_callback, phase="photo_upload", message=f"Intento {attempt_label} de selfie.")
-            if attempt >= 2:
-                self.emit_progress(progress_callback, phase="photo_upload", message="Selfie subida mas de una vez. Marca de multiples selfies activada.")
-                self.emit_progress(progress_callback, phase="photo_upload", message=f"Reintentando con nueva foto. Intento {attempt_label}.")
-            current_dialog = self._complete_pre_selfie_account_step(
-                current_dialog,
-                page=page,
-                progress_callback=progress_callback,
-                timeout_ms=action_timeout_ms,
-            )
-            current_dialog = self._complete_owner_verification_selfie_step(
-                current_dialog,
-                page=page,
-                progress_callback=progress_callback,
-                timeout_ms=action_timeout_ms,
-            )
+            self._selfie_retries_hechos = attempt - 1
+            try:
+                self._raise_if_cancelled()
+                self._set_active_flow_context(current_dialog, page=page, source="selfie_attempt")
+                attempt_label = self._format_retry_attempt_label(attempt, max_selfie_retries)
+                self.emit_progress(progress_callback, phase="photo_upload", message=f"Intento {attempt_label} de selfie.")
+                if attempt >= 2:
+                    self.emit_progress(progress_callback, phase="photo_upload", message="Selfie subida mas de una vez. Marca de multiples selfies activada.")
+                    self.emit_progress(progress_callback, phase="photo_upload", message=f"Reintentando con nueva foto. Intento {attempt_label}.")
+                current_dialog = self._complete_pre_selfie_account_step(
+                    current_dialog,
+                    page=page,
+                    progress_callback=progress_callback,
+                    timeout_ms=action_timeout_ms,
+                )
+                current_dialog = self._complete_owner_verification_selfie_step(
+                    current_dialog,
+                    page=page,
+                    progress_callback=progress_callback,
+                    timeout_ms=action_timeout_ms,
+                )
+            except Exception:
+                # La foto del reintento aun no tiene dueno: sin esto se perdia.
+                self._discard_background_photo(prepared_photo, progress_callback=progress_callback)
+                raise
             self.emit_progress(progress_callback, phase="photo_upload", message="Modal de selfie detectado. Preparando subida...")
             self._mark_phase_timing("selfie_input_detected", attempt=attempt, url=page.url)
             self._record_run_stat("selfie_input_detected", attempt=attempt, url=page.url)
@@ -2066,23 +2172,6 @@ class ParipeSite(BaseSite):
                 self._observe_flow_state(current_dialog, page, "continue_clicked")
                 self.emit_progress(progress_callback, phase="continue_submit", message="Continuar presionado.")
                 resolution_source = "polling tradicional"
-                if extension_assisted:
-                    extension_state = self._extension_state(session, page, note="wait_loading_after_continue")
-                    extension_phase = self._extension_phase(extension_state)
-                    if self._extension_phase_is_at_least(extension_phase, "loading_after_continue") or extension_phase == "return_to_selfie":
-                        resolution_source = "extension"
-                        self._record_engine_resolution(session, extension_state, phase=extension_phase, source="extension", note="loading_after_continue")
-                        self.emit_progress(
-                            progress_callback,
-                            phase="processing_after_continue",
-                            message="espera selfie_stage -> loading_after_continue resuelta por extensión",
-                        )
-                    elif extension_strict:
-                        raise self._build_extension_strict_error(
-                            phase="loading_after_continue",
-                            reason="phase_unknown" if extension_phase == "unknown" else "phase_mismatch",
-                            state=extension_state,
-                        )
                 if resolution_source == "polling tradicional":
                     self._record_engine_resolution(session, None, phase="loading_after_continue", source="polling tradicional", note="loading_after_continue")
                     self.emit_progress(
@@ -2102,8 +2191,6 @@ class ParipeSite(BaseSite):
                     timeout_ms=block_wait_ms,
                     continue_clicked_at=continue_clicked_at,
                     session=session,
-                    extension_assisted=extension_assisted,
-                    extension_strict=extension_strict,
                 )
                 if self._final_submit_resolved():
                     return details_context, reserved_photo, max(attempt - 1, 0), deepfakescore_activated
@@ -2126,6 +2213,7 @@ class ParipeSite(BaseSite):
                     if not deepfakescore_activated:
                         self.emit_progress(progress_callback, phase="photo_upload", message="deepfakescore activado | reintentos: 1")
                         deepfakescore_activated = True
+                        self._deepfake_activado = True
                     else:
                         self.emit_progress(progress_callback, phase="photo_upload", message=f"deepfakescore activado | reintentos: {attempt}")
                     self.emit_progress(progress_callback, phase="photo_upload", message=exc.message)
@@ -2144,10 +2232,12 @@ class ParipeSite(BaseSite):
                     current_dialog = rebound_dialog or current_dialog
                     self._record_timeline_event("return_to_selfie", attempt=attempt, url=page.url)
                     self._set_active_flow_context(current_dialog, page=page, source="return_to_selfie")
-                    prepared_photo = self._start_background_photo_preparation(
-                        process_id=process_id,
-                        progress_callback=progress_callback,
-                    )
+                    # Con selfie del titular no se usa el pool: reservar la perderia.
+                    if owner_selfie_path is None:
+                        prepared_photo = self._start_background_photo_preparation(
+                            process_id=process_id,
+                            progress_callback=progress_callback,
+                        )
                     attempt += 1
                     continue
                 # Cualquier otro fallo de flujo sale por aqui. Antes salia con un
@@ -2235,6 +2325,7 @@ class ParipeSite(BaseSite):
                 (value || "")
                     .normalize("NFKD")
                     .replace(/[\\u0300-\\u036f]/g, "")
+                    .replace(/[\\u2018\\u2019\\u02bc]/g, "'")
                     .replace(/\\s+/g, " ")
                     .trim()
                     .toLowerCase();
@@ -2357,6 +2448,22 @@ class ParipeSite(BaseSite):
                 return frame.locator("[data-auto-he-block-context='1']").last
 
         return None
+    def _rechazo_de_selfie_creible(self, context: Locator) -> bool:
+        """Ni procesando a la vista ni "Continuar" apagado: el sitio pide otra foto."""
+
+        text = self._safe_normalized_text(context)
+        if any(token in text for token in self._selectors.processing_texts):
+            return False
+        for selector in self._selectors.processing_selectors:
+            with suppress(Exception):
+                if context.locator(selector).first.is_visible() is True:
+                    return False
+        with suppress(Exception):
+            button = self._find_button_by_labels(context, self._selectors.continue_texts)
+            if button is not None and button.is_enabled() is False:
+                return False
+        return True
+
     def _wait_for_details_dialog(
         self,
         flow_context: Locator,
@@ -2366,8 +2473,6 @@ class ParipeSite(BaseSite):
         timeout_ms: int,
         continue_clicked_at: float | None = None,
         session=None,
-        extension_assisted: bool = False,
-        extension_strict: bool = False,
     ) -> Locator:
         method_started_at = monotonic()
         grace_seconds = self.POST_CONTINUE_GRACE_SECONDS
@@ -2375,9 +2480,6 @@ class ParipeSite(BaseSite):
         self._set_active_flow_context(flow_context, page=page, source="wait_for_details_dialog_start")
         waiting_reported = False
         poll_iteration = 0
-        extension_block_hint = False
-        extension_return_hint = False
-        extension_state = None
         fallback_reason = "phase_unknown"
         first_block_signal_at: float | None = None
         first_block_confirmed_at: float | None = None
@@ -2398,51 +2500,9 @@ class ParipeSite(BaseSite):
             self._raise_if_cancelled()
             if bool(getattr(self, "_final_submit_already_clicked", False)):
                 return self._get_active_flow_context(page) or flow_context
+            self._cerrar_dialogos_ajenos(page, momento="espera_bloque")
             poll_iteration += 1
             poll_started_at = monotonic()
-            extension_phase = "unknown"
-            if extension_assisted:
-                extension_state = self._extension_state(session, page, note="wait_block_read_ready")
-                extension_phase = self._extension_phase(extension_state)
-                if self._extension_phase_is_at_least(extension_phase, "block_read_ready"):
-                    extension_block_hint = True
-                    fallback_reason = f"phase_{extension_phase}"
-                    self.emit_progress(
-                        progress_callback,
-                        phase="processing_after_continue",
-                        message="Extensión detectó block_read_ready. Se usa como fuente primaria.",
-                    )
-                elif extension_phase == "return_to_selfie":
-                    extension_return_hint = True
-                    fallback_reason = "phase_return_to_selfie"
-                elif extension_phase != "unknown":
-                    fallback_reason = f"phase_{extension_phase}"
-            if extension_assisted and extension_phase == "unknown":
-                extension_resolution = ExtensionFlowEngine.resolve_block_read_ready(
-                    session=session,
-                    page=page,
-                    note="wait_block_read_ready",
-                )
-                extension_state = extension_resolution.state
-                if extension_resolution.resolved:
-                    extension_block_hint = True
-                    self.emit_progress(
-                        progress_callback,
-                        phase="processing_after_continue",
-                        message="Extensión detectó block_read_ready. Se usa como fuente primaria.",
-                    )
-                else:
-                    fallback_reason = extension_resolution.reason
-                    extension_resolution = ExtensionFlowEngine.resolve_return_to_selfie(
-                        session=session,
-                        page=page,
-                        note="wait_return_to_selfie",
-                    )
-                    extension_state = extension_resolution.state
-                    if extension_resolution.resolved:
-                        extension_return_hint = True
-                    else:
-                        fallback_reason = extension_resolution.reason
             if not waiting_reported:
                 self.emit_progress(
                     progress_callback,
@@ -2479,18 +2539,6 @@ class ParipeSite(BaseSite):
                     phase="processing_after_continue",
                     message="loading detectado tras Continuar",
                 )
-            if fast_snapshot.get("hasSelfieInput", False) and fast_snapshot.get("hasContinueButton", False):
-                self._record_timeline_event("return_to_selfie_detected", url=page_url, source="wait_for_details_dialog")
-                self.emit_progress(
-                    progress_callback,
-                    phase="photo_upload",
-                    message="selfie rechazada: return_to_selfie detectado",
-                )
-                raise ParipeFlowError(
-                    "photo_upload",
-                    "Retorno a selfie detectado tras la validacion. El flujo volvio a mostrar input file y Continuar.",
-                    final_status="selfie_retry",
-                )
             fast_block_signal_count = sum(
                 1
                 for enabled in (
@@ -2506,6 +2554,20 @@ class ParipeSite(BaseSite):
                 page.wait_for_timeout(self._BLOCK_WAIT_POLL_MS)
                 continue
 
+            if fast_snapshot.get("hasSelfieInput", False) and fast_snapshot.get("hasContinueButton", False) and self._rechazo_de_selfie_creible(
+                snapshot_context
+            ):
+                self._record_timeline_event("return_to_selfie_detected", url=page_url, source="wait_for_details_dialog")
+                self.emit_progress(
+                    progress_callback,
+                    phase="photo_upload",
+                    message="selfie rechazada: return_to_selfie detectado",
+                )
+                raise ParipeFlowError(
+                    "photo_upload",
+                    "Retorno a selfie detectado tras la validacion. El flujo volvio a mostrar input file y Continuar.",
+                    final_status="selfie_retry",
+                )
             snapshot_context = self._fast_mark_block_context_from_button(page)
             if bool(getattr(self, "_final_submit_already_clicked", False)):
                 return self._get_active_flow_context(page) or snapshot_context or flow_context
@@ -2604,57 +2666,6 @@ class ParipeSite(BaseSite):
                     self._latest_block_snapshot_text = self._capture_block_snapshot_text(block_context, page)
                     return block_context
             
-            if extension_block_hint:
-                self._record_engine_resolution(
-                    session,
-                    extension_state,
-                    phase="block_read_ready",
-                    source="extension",
-                    note="block_read:phase_match",
-                )
-                self.emit_progress(
-                    progress_callback,
-                    phase="block_read",
-                    message="espera de bloque resuelta por extensión",
-                )
-                return block_context
-            if extension_return_hint:
-                structural_sources = [
-                    name
-                    for name in ("file_input", "user_avatar", "continue_button", "selfie_container", "account_options")
-                    if selfie_signals.get(name, False)
-                ]
-                textual_sources = [
-                    name
-                    for name in ("selfie_text", "account_options")
-                    if selfie_signals.get(name, False)
-                ]
-                self._record_engine_resolution(
-                    session,
-                    extension_state,
-                    phase="return_to_selfie",
-                    source="extension",
-                    note="selfie_retry:phase_match",
-                )
-                self.emit_progress(
-                    progress_callback,
-                    phase="photo_upload",
-                    message="return_to_selfie resuelto por extensión",
-                )
-                raise ParipeFlowError(
-                    "photo_upload",
-                    (
-                        "Retorno a selfie detectado. "
-                        f"user_avatar={'si' if selfie_signals['user_avatar'] else 'no'}, "
-                        f"Continuar={'si' if selfie_signals['continue_button'] else 'no'}, "
-                        f"texto_selfie={'si' if selfie_signals['selfie_text'] else 'no'}, "
-                        "sin senales de bloque activas. "
-                        f"Senales: {self._format_active_signals(selfie_signals)}. "
-                        f"Activadores deepfakescore estructurales: {', '.join(structural_sources) if structural_sources else 'ninguno'}. "
-                        f"textuales: {', '.join(textual_sources) if textual_sources else 'ninguno'}."
-                    ),
-                    final_status="selfie_retry",
-                )
             evaluate_block_started_at = monotonic()
             block_evaluation = self._evaluate_block_candidate(
                 block_context,
@@ -2730,13 +2741,6 @@ class ParipeSite(BaseSite):
                     message="Bloque detectado en contexto nuevo tras el retry. Se prioriza block_read normal.",
                 )
             if block_evaluation["confirmed"]:
-                if extension_strict:
-                    raise self._build_extension_strict_error(
-                        phase="block_read_ready",
-                        reason=fallback_reason,
-                        state=extension_state,
-                        extra={"blockPayloadMissing": True},
-                    )
                 self._record_engine_resolution(
                     session,
                     None,
@@ -2768,13 +2772,7 @@ class ParipeSite(BaseSite):
                     ),
                 )
                 return block_context
-            if self._selfie_phase_visible(page, current_context):
-                if extension_strict:
-                    raise self._build_extension_strict_error(
-                        phase="return_to_selfie",
-                        reason=fallback_reason,
-                        state=extension_state,
-                    )
+            if self._selfie_phase_visible(page, current_context) and self._rechazo_de_selfie_creible(current_context):
                 structural_sources = [
                     name
                     for name in ("file_input", "user_avatar", "continue_button", "selfie_container", "account_options")
@@ -2943,6 +2941,14 @@ class ParipeSite(BaseSite):
             return
         except Exception:
             pass
+        # Un aviso del sitio (dialogo con fondo gris) se cierra, no se aparta:
+        # ocultarlo lo dejaba abierto y la pagina ignoraba el click.
+        if self._cerrar_dialogos_ajenos(locator, momento=phase):
+            try:
+                locator.click(timeout=2_000)
+                return
+            except Exception:
+                pass
         # Antes de forzar nada: mirar si hay algo encima y apartarlo. Forzar
         # con un estorbo delante no es "insistir mas", es pulsar OTRA COSA: el
         # chat del sitio tapando el boton se llevaba el click.
@@ -3637,8 +3643,6 @@ class ParipeSite(BaseSite):
         timeout_ms: int,
         progress_callback: ProgressCallback | None = None,
         session=None,
-        extension_assisted: bool = False,
-        extension_strict: bool = False,
     ) -> None:
         if self._final_submit_resolved():
             return
@@ -3650,6 +3654,9 @@ class ParipeSite(BaseSite):
         self._record_run_stat("final_click_started", source="_submit_final", url=page_url)
         self.emit_progress(progress_callback, phase="final_submit", message="final_submit timing started")
         snapshot_context = self._find_block_context_snapshot(page)
+        # El detector pudo pulsar mientras se resolvia el contexto.
+        if self._final_submit_resolved():
+            return
         if snapshot_context is not None:
             button = self._find_button_by_labels(snapshot_context, self._selectors.final_submit_texts)
             if button is not None:
@@ -3674,29 +3681,12 @@ class ParipeSite(BaseSite):
                 # reintenta nunca, y devuelve la excepcion en vez de lanzarla
                 # para que sea `_detect_final_result` quien decida mirando el
                 # sitio.
+                self._esperar_boton_pulsable(button, page=page)
                 self._mark_phase_timing("final_click_done", source="_submit_final_snapshot", url=page_url)
                 self._record_run_stat("final_click_done", source="_submit_final_snapshot", url=page_url)
                 self._after_final_click_done(page=page)
                 self._dispatch_final_click_once(button, progress_callback=progress_callback)
                 return
-        if extension_assisted:
-            extension_state = self._extension_state(session, page, note="wait_final_submit_ready")
-            extension_phase = self._extension_phase(extension_state)
-            if self._extension_phase_is_at_least(extension_phase, "final_submit_ready"):
-                resolution_reported = True
-                self._record_engine_resolution(session, extension_state, phase=extension_phase, source="extension", note="final_submit")
-                self.emit_progress(
-                    progress_callback,
-                    phase="final_submit",
-                    message="espera block_read_ready -> final_submit_ready resuelta por extensión",
-                )
-            elif extension_strict and extension_phase == "unknown":
-                raise self._build_extension_strict_error(
-                    phase="final_submit_ready",
-                    reason="phase_unknown",
-                    state=extension_state,
-                )
-
         # FASE 1 (previa al despacho): localizar y esperar el boton. Aqui si es
         # seguro reintentar, porque todavia no se envio nada al sitio.
         button: Locator | None = None
@@ -3709,6 +3699,9 @@ class ParipeSite(BaseSite):
                     button = self._find_final_submit_button(resolved_context, page=page)
                     if button is not None:
                         dialog = resolved_context
+
+            if self._final_submit_resolved():
+                return
 
             if button is None:
                 raise ParipeFlowError(
@@ -3762,6 +3755,7 @@ class ParipeSite(BaseSite):
         # despacho falla no se reintenta con force=True ni con evaluate(): se deja que
         # _detect_final_result decida, y si no hay confirmacion el resultado sera
         # "no confirmado", nunca un segundo envio.
+        self._esperar_boton_pulsable(button, page=page)
         self._record_timeline_event("final_button_clicked", source="locator_single_dispatch", url=page_url)
         self._after_final_click_done(page=page)
 
@@ -3823,83 +3817,17 @@ class ParipeSite(BaseSite):
         reserved_photo_id: str | None,
         progress_callback: ProgressCallback | None,
         session=None,
-        extension_assisted: bool = False,
-        extension_strict: bool = False,
     ) -> SiteExecutionResult:
         deadline = monotonic() + (timeout_ms / 1000)
         last_successful_step = "final_submit"
         baseline_signature = self._result_signature(dialog, page)
         inferred_success_since: float | None = None
-        extension_final_hint = False
-        extension_state = None
         fallback_reason = "phase_unknown"
+        fallos_seguidos = 0
         while monotonic() < deadline:
             self._raise_if_cancelled()
-            extension_phase = "unknown"
-            if extension_assisted:
-                extension_state = self._extension_state(session, page, note="wait_final_result_ready")
-                extension_phase = self._extension_phase(extension_state)
-                if extension_phase == "final_result_ready":
-                    extension_final_hint = True
-                    fallback_reason = "phase_final_result_ready"
-                    self.emit_progress(
-                        progress_callback,
-                        phase="final_result",
-                        message="Extensión detectó final_result_ready. Se usa como fuente primaria.",
-                    )
-                elif extension_phase != "unknown":
-                    fallback_reason = f"phase_{extension_phase}"
-            if extension_assisted and extension_phase == "unknown":
-                extension_resolution = ExtensionFlowEngine.resolve_final_result_ready(
-                    session=session,
-                    page=page,
-                    note="wait_final_result_ready",
-                )
-                extension_state = extension_resolution.state
-                if extension_resolution.resolved:
-                    extension_final_hint = True
-                    self.emit_progress(
-                        progress_callback,
-                        phase="final_result",
-                        message="Extensión detectó final_result_ready. Se usa como fuente primaria.",
-                    )
-                else:
-                    fallback_reason = extension_resolution.reason
-            if extension_final_hint:
-                self._record_engine_resolution(
-                    session,
-                    extension_state,
-                    phase="final_result_ready",
-                    source="extension",
-                    note="final_result:phase_match",
-                )
-                self.emit_progress(
-                    progress_callback,
-                    phase="final_result",
-                    message="final_result_ready resuelto por extensión",
-                )
-                self._ensure_final_result_started(page=page)
-                self._final_result_already_detected = True
-                result = self._build_final_success_result(
-                    station_name=station_name,
-                    block_price=block_price,
-                    block_time=block_time,
-                    block_duration=block_duration,
-                    selfie_retry_count=selfie_retry_count,
-                    deepfakescore_activated=deepfakescore_activated,
-                    reserved_photo_id=reserved_photo_id,
-                )
-                self._record_final_result_flow_state(page=page, source="final_result:extension")
-                self._ensure_final_result_done(result=result, page=page)
-                return result
             success_count = self._count_success_messages(dialog, page)
             if success_count > 0:
-                if extension_strict:
-                    raise self._build_extension_strict_error(
-                        phase="final_result_ready",
-                        reason=fallback_reason,
-                        state=extension_state,
-                    )
                 self._record_engine_resolution(
                     session,
                     None,
@@ -3933,16 +3861,22 @@ class ParipeSite(BaseSite):
                 return result
             body_text = self._safe_normalized_text(page.locator("body").first)
             terminal_state = self._resolve_terminal_state(body_text)
+            # Dos lecturas seguidas: un toast pasajero no puede dar la corrida por fallida.
+            fallos_seguidos = fallos_seguidos + 1 if terminal_state in ("error", "no_block") else 0
+            if fallos_seguidos < 2:
+                terminal_state = None
             if terminal_state == "error":
                 raise ParipeFlowError(
                     "final_result",
                     "Se presiono 'He llegado', pero el sitio devolvio un error antes de la confirmacion final. Ultimo paso exitoso: final_submit.",
+                    explicito_del_sitio=True,
                 )
             if terminal_state == "no_block":
                 raise ParipeFlowError(
                     "final_result",
                     "El bloque desaparecio o quedo indisponible antes de la confirmacion final. Ultimo paso exitoso: final_submit.",
                     final_status="no_block",
+                    explicito_del_sitio=True,
                 )
             if "procesando" in body_text or "validando" in body_text or "cargando" in body_text:
                 last_successful_step = "final_submit"
@@ -4251,6 +4185,7 @@ class ParipeSite(BaseSite):
                     (value || "")
                         .normalize("NFKD")
                         .replace(/[\\u0300-\\u036f]/g, "")
+                        .replace(/[\\u2018\\u2019\\u02bc]/g, "'")
                         .replace(/\\s+/g, " ")
                         .trim()
                         .toLowerCase();
@@ -4413,89 +4348,11 @@ class ParipeSite(BaseSite):
     @staticmethod
     def _normalize_text(text: str) -> str:
         normalized = unicodedata.normalize("NFKD", text)
+        # El apostrofo curvo no es ascii: sin esto "I\u2019m here" quedaba "im here".
+        normalized = normalized.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
         ascii_text = normalized.encode("ascii", "ignore").decode("ascii")
         compact = _WHITESPACE_RE.sub(" ", ascii_text).strip()
         return compact.lower()
-
-    @staticmethod
-    def _use_extension_engine(local_config: LocalConfig, request: ProcessExecutionRequest) -> bool:
-        request_mode = (request.execution_mode or "").strip().lower()
-        config_mode = (local_config.flow_engine or "").strip().lower()
-        return local_config.enable_browser_extension and (request_mode == "extension" or config_mode == "extension")
-
-    @staticmethod
-    def _build_extension_strict_error(*, phase: str, reason: str, state: dict | None, extra: dict | None = None) -> ParipeFlowError:
-        state = state if isinstance(state, dict) else {}
-        diagnostics = state.get("diagnostics") if isinstance(state.get("diagnostics"), dict) else {}
-        payload = {
-            "reason": reason,
-            "observer_state": {
-                "phase": state.get("phase"),
-                "last_valid_phase": state.get("lastValidPhase") or state.get("last_valid_phase"),
-                "site": state.get("site"),
-                "href": state.get("href"),
-                "stateSource": state.get("stateSource"),
-                "signals": state.get("signals"),
-            },
-            "diagnostics": diagnostics,
-        }
-        if extra:
-            payload.update(extra)
-        return ParipeFlowError(
-            phase,
-            f"Modo extension estricto: la extension no resolvio {phase}. Diagnostico: {payload}",
-            final_status="extension_incomplete",
-        )
-
-    @staticmethod
-    def _extension_state(session, page: Page, *, note: str) -> dict | None:
-        if session is None or not hasattr(session, "capture_extension_debug"):
-            return None
-        snapshot = session.capture_extension_debug(page=page, note=note)
-        if not snapshot:
-            return None
-        state = snapshot.get("state")
-        return state if isinstance(state, dict) else None
-
-    @staticmethod
-    def _extension_phase(state: dict | None) -> str:
-        if not isinstance(state, dict):
-            return "unknown"
-        phase = str(state.get("phase") or "unknown")
-        if phase != "unknown":
-            return phase
-        return str(state.get("lastValidPhase") or "unknown")
-
-    @staticmethod
-    def _extension_phase_rank(phase: str) -> int | None:
-        return {
-            "iframe_entry": 0,
-            "selfie_stage": 1,
-            "loading_after_continue": 2,
-            "block_read_ready": 3,
-            "final_submit_ready": 4,
-            "final_result_ready": 5,
-        }.get(phase)
-
-    @classmethod
-    def _extension_phase_is_at_least(cls, phase: str, expected_phase: str) -> bool:
-        phase_rank = cls._extension_phase_rank(phase)
-        expected_rank = cls._extension_phase_rank(expected_phase)
-        return phase_rank is not None and expected_rank is not None and phase_rank >= expected_rank
-
-    @classmethod
-    def _extension_phase_action(cls, phase: str) -> str:
-        if phase in {"iframe_entry", "selfie_stage", "return_to_selfie"}:
-            return "selfie"
-        if phase == "loading_after_continue":
-            return "loading"
-        if phase == "block_read_ready":
-            return "block"
-        if phase == "final_result_ready":
-            return "final"
-        if cls._extension_phase_is_at_least(phase, "final_submit_ready"):
-            return "block"
-        return "unknown"
 
     @staticmethod
     def _record_engine_resolution(session, state: dict | None, *, phase: str, source: str, note: str) -> None:

@@ -26,8 +26,6 @@ def test_load_old_config_adds_theme_default(tmp_path) -> None:
     # que cualquier agente que no tocara la configuracion acumulase navegadores.
     assert config.keep_browser_open is False
     assert config.flow_engine == "traditional"
-    assert config.enable_browser_extension is True
-    assert config.browser_extension_overlay is True
     assert config.last_result_filter == "general"
     assert config.agent_name_confirmed is False
 
@@ -50,28 +48,6 @@ def test_save_persists_theme_mode(tmp_path) -> None:
 
     assert saved.theme_mode == "dark"
     assert raw_data["theme_mode"] == "dark"
-
-
-def test_save_persists_browser_extension_flags(tmp_path) -> None:
-    service = LocalConfigService()
-    service._config_dir = tmp_path  # noqa: SLF001
-    service._config_path = tmp_path / "main_app_config.json"  # noqa: SLF001
-
-    saved = service.save(
-        service.load().model_copy(
-            update={
-                "enable_browser_extension": True,
-                "browser_extension_overlay": False,
-            }
-        )
-    )
-
-    raw_data = json.loads(service._config_path.read_text(encoding="utf-8"))  # noqa: SLF001
-
-    assert saved.enable_browser_extension is True
-    assert saved.browser_extension_overlay is False
-    assert raw_data["enable_browser_extension"] is True
-    assert raw_data["browser_extension_overlay"] is False
 
 
 def test_save_persists_selfie_retry_limit(tmp_path) -> None:
@@ -112,31 +88,6 @@ def test_load_existing_agent_name_marks_it_confirmed_when_not_placeholder(tmp_pa
 
     assert config.agent_name == "Carlos"
     assert config.agent_name_confirmed is True
-
-
-def test_load_old_config_migrates_browser_extension_defaults(tmp_path) -> None:
-    service = LocalConfigService()
-    service._config_dir = tmp_path  # noqa: SLF001
-    service._config_path = tmp_path / "main_app_config.json"  # noqa: SLF001
-    service._config_path.write_text(  # noqa: SLF001
-        json.dumps(
-            {
-                "agent_name": "Carlos",
-                "page_timeout_seconds": 180,
-                "action_timeout_seconds": 180,
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    config = service.load()
-    raw_data = json.loads(service._config_path.read_text(encoding="utf-8"))  # noqa: SLF001
-
-    assert config.enable_browser_extension is True
-    assert config.browser_extension_overlay is True
-    assert raw_data["flow_engine"] == "traditional"
-    assert raw_data["enable_browser_extension"] is True
-    assert raw_data["browser_extension_overlay"] is True
 
 
 def test_load_ignores_legacy_owner_selfie_slot_fields(tmp_path) -> None:

@@ -128,7 +128,7 @@ def probe_timers():
     window._run_scheduled_extension_status_refresh = lambda: MainAppWindow._run_scheduled_extension_status_refresh(window)
     window._schedule_extension_status_refresh = lambda delay_ms=1000: MainAppWindow._schedule_extension_status_refresh(window, delay_ms)
     window._safe_after = lambda _delay, callback: pending.append(callback)
-    with patch.object(BrowserManager, "get_latest_session", return_value=None), patch.object(BrowserManager, "get_latest_extension_debug", return_value={}):
+    with patch.object(BrowserManager, "get_latest_session", return_value=None):
         window.refresh_extension_status()
         initial = len(pending)
         for _ in range(10):
@@ -234,29 +234,6 @@ def probe_upload_error():
     return {"callback_error": None, "error_handler_calls": len(errors)}
 
 
-def probe_updater():
-    calls = []
-    def download():
-        calls.append(current_thread().name)
-        sleep(0.1)
-        return NS(path=Path("offline-not-created.zip"))
-    window = NS(
-        _is_closing=False,
-        _validate_updater_ready=lambda: None,
-        _download_update_package_from_github=download,
-        _launch_integrated_updater=lambda _path: False,
-        _broadcast_status_message=lambda *_args, **_kwargs: None,
-        _safe_after=lambda _delay, callback, **_kwargs: callback(),
-    )
-    window._request_external_update_worker = lambda: MainAppWindow._request_external_update_worker(window)
-    window._finish_external_update_request = lambda downloaded_update: MainAppWindow._finish_external_update_request(window, downloaded_update)
-    started = monotonic()
-    MainAppWindow.request_external_update(window)
-    blocked_ms = round((monotonic() - started) * 1000)
-    sleep(0.15)
-    return {"download_threads": calls, "blocked_ms": blocked_ms}
-
-
 def probe_video_failure():
     failed, batches = [], []
     service = VideoContributionService.__new__(VideoContributionService)
@@ -357,7 +334,7 @@ def probe_widgets():
 
 
 def main():
-    probes = {"access": probe_access, "timers": probe_timers, "admin_users": probe_admin_users, "logging": probe_logging, "photo_review": probe_review, "upload_error": probe_upload_error, "updater": probe_updater, "video_failure": probe_video_failure, "actions": probe_actions, "admin_access": probe_admin_access, "paripe_context": probe_paripe_context}
+    probes = {"access": probe_access, "timers": probe_timers, "admin_users": probe_admin_users, "logging": probe_logging, "photo_review": probe_review, "upload_error": probe_upload_error, "video_failure": probe_video_failure, "actions": probe_actions, "admin_access": probe_admin_access, "paripe_context": probe_paripe_context}
     if "--widgets" in sys.argv:
         probes["widgets"] = probe_widgets
     for name, probe in probes.items():

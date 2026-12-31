@@ -92,7 +92,6 @@ def test_solo_la_confirmacion_positiva_del_sitio_produce_exito(nombre, modulo) -
     señales_positivas = (
         "success_text",            # texto de exito en el iframe
         "_count_success_messages", # marcadores de exito de Paripe
-        "extension_final_hint",    # pista de la extension (fuera de alcance)
     )
     for bloque in src.split("success=True")[:-1]:
         contexto = bloque[-1400:]

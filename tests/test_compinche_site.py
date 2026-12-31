@@ -15,8 +15,6 @@ def _local_config() -> LocalConfig:
         action_timeout_seconds=25,
         max_selfie_retries=2,
         keep_browser_open=False,
-        enable_browser_extension=True,
-        browser_extension_overlay=True,
     )
 
 
@@ -45,22 +43,6 @@ def test_compinche_execute_traditional_routes_to_private_traditional_pipeline() 
 
     assert result.success is True
     assert calls == [("traditional", "traditional")]
-
-
-def test_compinche_execute_extension_routes_to_private_extension_pipeline() -> None:
-    site = CompincheSite()
-    calls: list[tuple[str, str]] = []
-
-    def fake_execute_extension(request, *, local_config, progress_callback):
-        calls.append(("extension", request.execution_mode))
-        return SiteExecutionResult(success=True, message="ok", final_status="success", phase="done")
-
-    site._execute_extension = fake_execute_extension  # type: ignore[method-assign]  # noqa: SLF001
-
-    result = site.execute_extension(_request(execution_mode="testing"), local_config=_local_config())
-
-    assert result.success is True
-    assert calls == [("extension", "extension")]
 
 
 def test_compinche_action_mapping_keeps_each_ui_action_separate() -> None:
@@ -396,35 +378,6 @@ def test_compinche_iframe_flow_moves_directly_from_block_read_to_final_submit() 
     recorded_events = [item["event"] for item in run_context.run_stats.export_timeline()]
     assert "final_result_started" in recorded_events
     assert "final_result_done" in recorded_events
-
-
-def test_compinche_block_phase_skips_selfie_stage_in_extension_mode() -> None:
-    site = CompincheSite()
-    progress_events: list[tuple[str, str]] = []
-    session = SimpleNamespace(
-        capture_extension_debug=lambda **_kwargs: {"state": {"phase": "block_read_ready"}},
-        record_engine_phase_usage=lambda **_kwargs: None,
-    )
-
-    site._resolve_block_context = lambda _page, _root: "block-root"  # type: ignore[method-assign]  # noqa: SLF001
-    site._require_photo_input = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("No debe intentar selfie_stage"))  # type: ignore[method-assign]  # noqa: SLF001
-
-    block_context, reserved_photo, retry_count, deepfakescore_activated = site._complete_selfie_until_block(  # noqa: SLF001
-        root="iframe-root",  # type: ignore[arg-type]
-        page=object(),  # type: ignore[arg-type]
-        progress_callback=lambda phase, message: progress_events.append((phase, message)),
-        action_timeout_ms=5_000,
-        block_wait_ms=5_000,
-        max_selfie_retries=2,
-        session=session,
-        extension_assisted=True,
-    )
-
-    assert block_context == "block-root"
-    assert reserved_photo is None
-    assert retry_count == 0
-    assert deepfakescore_activated is False
-    assert any("block_read_ready" in message for _, message in progress_events)
 
 
 def test_compinche_timing_summary_uses_combined_site_validation_and_block_click() -> None:

@@ -245,11 +245,24 @@ class FormPanel(ctk.CTkFrame):
             "owner_selfie_path": self._owner_selfie_path,
         }
 
+    _run_locked = False
+
+    def set_run_locked(self, locked: bool) -> None:
+        """Con una corrida en marcha, la foto del titular no se cambia ni se quita."""
+
+        self._run_locked = bool(locked)
+        self.owner_selfie_button.configure(state="disabled" if self._run_locked else "normal")
+        self._sync_remove_button()
+
+    def _sync_remove_button(self) -> None:
+        activo = self._owner_selfie_path and not self._run_locked
+        self.owner_selfie_remove_button.configure(state="normal" if activo else "disabled")
+
     def set_owner_selfie_state(self, *, enabled: bool, path: str | None) -> None:
         self._owner_selfie_var.set(enabled)
         self._owner_selfie_path = path
         self.owner_selfie_label.configure(text=self._owner_selfie_display_name(path))
-        self.owner_selfie_remove_button.configure(state="normal" if path else "disabled")
+        self._sync_remove_button()
 
     def clear(self) -> None:
         self.reset_defaults()

@@ -18,6 +18,9 @@ class PhotoCleanupService:
     _MISSING_AVAILABLE_REASON = "missing_storage_integrity_cleanup"
     _DB_ERROR_AFTER_STORAGE_DELETE_PREFIX = "Storage borrado, pero fallo update DB:"
     _RECENT_ERROR_LIMIT = 5
+    _UNCONFIRMED_DELETE_MESSAGE = (
+        "Storage no confirmo el borrado (probablemente falta permiso)."
+    )
 
     def __init__(
         self,
@@ -213,14 +216,20 @@ class PhotoCleanupService:
         for bucket_name, items in paths_by_bucket.items():
             storage_paths = [str(item["file_path"]) for item in items]
             try:
-                self._client_provider.remove_files(
-                    bucket_name=bucket_name,
-                    storage_paths=storage_paths,
+                removed = set(
+                    self._client_provider.remove_files(
+                        bucket_name=bucket_name,
+                        storage_paths=storage_paths,
+                    )
+                    or []
                 )
             except Exception:
                 self._cleanup_orphan_storage_one_by_one(bucket_name, items, result)
                 continue
             for item in items:
+                if item["file_path"] not in removed:
+                    self._append_unconfirmed_orphan(result, item)
+                    continue
                 result.deleted_count += 1
                 item["result"] = "cleaned"
                 item["message"] = "Archivo huerfano eliminado de Storage."
@@ -253,7 +262,7 @@ class PhotoCleanupService:
         for item in items:
             storage_path = str(item.get("file_path") or "")
             try:
-                self._client_provider.remove_file(
+                removed = self._client_provider.remove_file(
                     bucket_name=bucket_name,
                     storage_path=storage_path,
                 )
@@ -271,10 +280,19 @@ class PhotoCleanupService:
                 item["message"] = message
                 result.items.append(item)
                 continue
+            if storage_path not in (removed or []):
+                self._append_unconfirmed_orphan(result, item)
+                continue
             result.deleted_count += 1
             item["result"] = "cleaned"
             item["message"] = "Archivo huerfano eliminado de Storage."
             result.items.append(item)
+
+    def _append_unconfirmed_orphan(self, result: PhotoCleanupResult, item: dict) -> None:
+        result.error_count += 1
+        item["result"] = "storage_error"
+        item["message"] = self._UNCONFIRMED_DELETE_MESSAGE
+        result.items.append(item)
 
     def cleanup_all_consumed_photos(
         self,
@@ -465,10 +483,17 @@ class PhotoCleanupService:
                 result.items.append(item)
                 continue
             try:
-                self._client_provider.remove_file(
-                    bucket_name=self._bucket_for_record(record),
+                bucket_name = self._bucket_for_record(record)
+                removed = self._client_provider.remove_file(
+                    bucket_name=bucket_name,
                     storage_path=normalized_path,
                 )
+                # Aqui lo normal es que ya estuviera borrado y no venga en la
+                # lista: se confirma preguntando por el archivo.
+                if normalized_path not in (removed or []) and not self._object_is_missing(
+                    bucket_name, normalized_path
+                ):
+                    raise RuntimeError(self._UNCONFIRMED_DELETE_MESSAGE)
             except Exception as exc:
                 if not self._is_storage_missing_error(str(exc)):
                     message = f"Reconciliacion pendiente: fallo storage: {exc}"
@@ -557,10 +582,15 @@ class PhotoCleanupService:
 
         for record, item, normalized_path in prepared_items:
             try:
-                self._client_provider.remove_file(
-                    bucket_name=self._bucket_for_record(record),
+                bucket_name = self._bucket_for_record(record)
+                removed = self._client_provider.remove_file(
+                    bucket_name=bucket_name,
                     storage_path=normalized_path,
                 )
+                if normalized_path not in (removed or []) and not self._object_is_missing(
+                    bucket_name, normalized_path
+                ):
+                    raise RuntimeError(self._UNCONFIRMED_DELETE_MESSAGE)
             except Exception as exc:
                 message = str(exc)
                 result.error_count += 1
@@ -600,12 +630,32 @@ class PhotoCleanupService:
         if not bucket_name:
             return False
         try:
-            remove_files(
-                bucket_name=bucket_name,
-                storage_paths=[storage_path for _record, _item, storage_path in prepared_items],
+            removed = set(
+                remove_files(
+                    bucket_name=bucket_name,
+                    storage_paths=[storage_path for _record, _item, storage_path in prepared_items],
+                )
+                or []
             )
         except Exception:
             return False
+        # Lo que Storage no confirma no se marca como limpio. Queda con
+        # `cleanup_error` para que las tandas no lo vuelvan a pedir sin fin.
+        for record, item, path in prepared_items:
+            if path in removed:
+                continue
+            if self._object_is_missing(bucket_name, path):
+                # Ya no estaba: no hay nada que borrar, la fila se cierra.
+                removed.add(path)
+                continue
+            result.error_count += 1
+            item["result"] = "storage_error"
+            item["message"] = self._UNCONFIRMED_DELETE_MESSAGE
+            result.items.append(item)
+            self._mark_cleanup_error_safe(record.id, self._UNCONFIRMED_DELETE_MESSAGE)
+        prepared_items = [entry for entry in prepared_items if entry[2] in removed]
+        if not prepared_items:
+            return True
         try:
             bulk_success([record for record, _item, _path in prepared_items])
         except Exception as exc:
@@ -853,6 +903,16 @@ class PhotoCleanupService:
         result.recent_errors.append(message)
         if len(result.recent_errors) > self._RECENT_ERROR_LIMIT:
             result.recent_errors = result.recent_errors[-self._RECENT_ERROR_LIMIT :]
+
+    def _object_is_missing(self, bucket_name: str, storage_path: str) -> bool:
+        try:
+            self._client_provider.download_binary(
+                bucket_name=bucket_name,
+                storage_path=storage_path,
+            )
+        except Exception as exc:
+            return self._is_storage_missing_error(str(exc))
+        return False
 
     def _bucket_for_record(self, record: PhotoRecord) -> str:
         bucket_name = str(getattr(record, "storage_bucket", "") or "").strip()

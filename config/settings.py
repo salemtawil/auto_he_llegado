@@ -112,8 +112,6 @@ class Settings:
     google_drive_share_anyone: bool = False
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
-    use_chrome_profile_extension: bool = False
-    chrome_profile_dir: Path | None = None
     chrome_executable_path: Path | None = None
     supabase_legacy_storage_buckets: tuple[str, ...] = ()
     supabase_storage_limit_mb: int = 0
@@ -139,14 +137,6 @@ def get_settings() -> Settings:
     )
     if not local_data_dir.is_absolute():
         local_data_dir = (PROJECT_ROOT / local_data_dir).resolve()
-    chrome_profile_value = _get_env("AUTO_HE_LLEGADO_CHROME_PROFILE_DIR")
-    chrome_profile_dir = (
-        Path(chrome_profile_value).expanduser()
-        if chrome_profile_value
-        else None
-    )
-    if chrome_profile_dir is not None and not chrome_profile_dir.is_absolute():
-        chrome_profile_dir = (PROJECT_ROOT / chrome_profile_dir).resolve()
     chrome_executable_value = _get_env("AUTO_HE_LLEGADO_CHROME_EXECUTABLE_PATH")
     chrome_executable_path = (
         Path(chrome_executable_value).expanduser()
@@ -179,6 +169,17 @@ def get_settings() -> Settings:
     )
     if not drive_oauth_token_path.is_absolute():
         drive_oauth_token_path = (PROJECT_ROOT / drive_oauth_token_path).resolve()
+
+    video_submission_mode = (
+        _get_env("VIDEO_SUBMISSION_MODE", "drive") or "drive"
+    ).lower()
+    # Con una errata no se archivaba ni se extraia nada y aun asi se
+    # desbloqueaba al agente.
+    if video_submission_mode not in ("drive", "frames", "both"):
+        raise ConfigurationError(
+            "Environment variable 'VIDEO_SUBMISSION_MODE' must be 'drive', "
+            f"'frames' or 'both' (got '{video_submission_mode}')."
+        )
 
     return Settings(
         app_name=_get_env("APP_NAME", "auto_he_llegado") or "auto_he_llegado",
@@ -220,9 +221,7 @@ def get_settings() -> Settings:
         video_max_candidate_frames=_get_int_env("VIDEO_MAX_CANDIDATE_FRAMES", 300),
         video_frame_dedupe_size=_get_int_env("VIDEO_FRAME_DEDUPE_SIZE", 0),
         video_jpeg_quality=_get_int_env("VIDEO_JPEG_QUALITY", 88),
-        video_submission_mode=(
-            _get_env("VIDEO_SUBMISSION_MODE", "drive") or "drive"
-        ).lower(),
+        video_submission_mode=video_submission_mode,
         video_min_duration_seconds=_get_float_env("VIDEO_MIN_DURATION_SECONDS", 10.0),
         video_duplicate_similarity_threshold=_get_float_env(
             "VIDEO_DUPLICATE_SIMILARITY_THRESHOLD",
@@ -242,11 +241,6 @@ def get_settings() -> Settings:
         google_drive_share_anyone=_get_bool_env("GOOGLE_DRIVE_SHARE_ANYONE", False),
         telegram_bot_token=_get_env("TELEGRAM_BOT_TOKEN", "") or "",
         telegram_chat_id=_get_env("TELEGRAM_CHAT_ID", "") or "",
-        use_chrome_profile_extension=_get_bool_env(
-            "AUTO_HE_LLEGADO_USE_CHROME_PROFILE_EXTENSION",
-            False,
-        ),
-        chrome_profile_dir=chrome_profile_dir,
         chrome_executable_path=chrome_executable_path,
         supabase_legacy_storage_buckets=_get_csv_env("SUPABASE_LEGACY_STORAGE_BUCKETS"),
     )

@@ -145,6 +145,11 @@ class PoolBadge(ctk.CTkFrame):
         self.caption_label.configure(text="Fotos disponibles")
         self.level_chip.configure(text="Actualizando", fg_color=INFO_SOFT, text_color=INFO)
 
+    def set_error(self) -> None:
+        self.count_label.configure(text="--", text_color=ERROR)
+        self.caption_label.configure(text="No se pudo actualizar")
+        self.level_chip.configure(text="Error", fg_color=ERROR_SOFT, text_color=ERROR)
+
     @staticmethod
     def _format_caption(snapshot: PhotoPoolSnapshot) -> str:
         if snapshot.new_bucket_name and not snapshot.old_bucket_name:

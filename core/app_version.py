@@ -9,7 +9,7 @@ para no inventar un segundo lenguaje de versiones en el mismo proyecto.
 
 from __future__ import annotations
 
-APP_VERSION = "2026.11.16.1"
+APP_VERSION = "2026.12.30.1"
 
 #: Cabecera con la que la app se identifica ante Supabase. El servidor la lee
 #: en las politicas: quien no la manda es una version vieja.

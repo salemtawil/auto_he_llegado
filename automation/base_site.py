@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import json
+import re
 
 from contextlib import suppress
 
@@ -16,6 +18,9 @@ from automation.flow_state_detector import FlowStateDetector, snapshot_to_dict
 from core.models import LocalConfig, ProcessExecutionRequest, SiteExecutionResult
 
 ProgressCallback = Callable[[str, str], None]
+
+# Query y fragmento de una URL: ahi viaja el token de sesion (`?token=`).
+_URL_CON_QUERY_RE = re.compile(r"(https?://[^\s?#'\"]*)[?#][^\s'\"]*")
 
 
 def _a_texto_corto(valor) -> str | None:
@@ -39,36 +44,6 @@ class BaseSite(ABC):
     def clone_for_run(self):
         return self
 
-    def _capture_extension_debug_if_useful(self, session, **kwargs):
-        """Captura el diagnostico de la extension solo si hay extension.
-
-        `capture_extension_debug` recorre TODOS los frames cuatro veces por
-        llamada (marcador, marcadores de contenido, ping, listado de frames,
-        este ultimo leyendo el innerText de cada uno) y hace tres copias
-        profundas del resultado. Las automatizaciones la llaman 7-8 veces por
-        corrida.
-
-        Hasta ahora no habia ningun corte util: el unico era `if snapshot is
-        None`, que no se cumple nunca, porque el evaluate tiene exito igual
-        aunque no haya ninguna extension (devuelve un dict con nulos). Con el
-        motor tradicional -que es el que corre de verdad- se pagaban asi
-        decenas de evaluaciones de DOM por corrida para rellenar un
-        diagnostico que nadie iba a mirar.
-
-        El corte lo tenia `AutomationV2Mixin`, pero `DEFAULT_AUTOMATION_VERSION`
-        es "v1", asi que no lo aplicaba nadie. Vive aqui, que es donde pasan
-        las corridas reales.
-        """
-
-        if session is None:
-            return None
-        if not getattr(session, "extension_enabled", False):
-            return None
-        capture = getattr(session, "capture_extension_debug", None)
-        if not callable(capture):
-            return None
-        return capture(**kwargs)
-
     def attach_run_context(self, run_context) -> None:
         self._process_run_context = run_context
 
@@ -76,7 +51,21 @@ class BaseSite(ABC):
         run_context = getattr(self, "_process_run_context", None)
         if run_context is None:
             return
+        if "url" in details:
+            details["url"] = self._sin_token(details["url"])
         run_context.run_stats.record(event, details or None)
+
+    @staticmethod
+    def _sin_token(valor: Any) -> Any:
+        """Quita query y fragmento de toda URL, tambien dentro de dicts y listas."""
+
+        if isinstance(valor, dict):
+            return {clave: BaseSite._sin_token(item) for clave, item in valor.items()}
+        if isinstance(valor, list):
+            return [BaseSite._sin_token(item) for item in valor]
+        if isinstance(valor, str):
+            return _URL_CON_QUERY_RE.sub(r"\1", valor)
+        return valor
 
     @staticmethod
     def _safe_page_url(page: Any) -> str:
@@ -131,7 +120,7 @@ class BaseSite(ABC):
             "snapshots_count": debug_state.get("snapshots_count", 0),
             "state_transitions": list(debug_state.get("state_transitions") or []),
             "first_seen_by_state": dict(debug_state.get("first_seen_by_state") or {}),
-            "snapshots": [dict(item) for item in debug_state.get("snapshots") or []],
+            "snapshots": [self._sin_token(dict(item)) for item in debug_state.get("snapshots") or []],
         }
 
     def _preparar_diagnostico(self, request) -> None:
@@ -476,6 +465,10 @@ class BaseSite(ABC):
             nodo = nodo.parentElement;
         }
         const objetivo = (nodo && nodo !== document.body) ? nodo : encima;
+        // Un dialogo NO se aparta: se cierra (_cerrar_dialogos_ajenos). Ocultar
+        // su fondo gris lo deja abierto para la pagina, que ignora los clicks
+        // de debajo: asi se quedo una corrida con la pantalla gris.
+        if (objetivo.closest('[role="dialog"], [aria-modal="true"]')) return null;
         const clases = typeof objetivo.className === 'string'
             ? objetivo.className.trim().split(/\s+/).slice(0, 2).join('.')
             : '';
@@ -505,6 +498,184 @@ class BaseSite(ABC):
             return locator.evaluate(self._JS_APARTAR_ESTORBO)
         except Exception:  # noqa: BLE001 - apartar es un extra, nunca un bloqueo
             return None
+
+    # ------------------------------------------------------------------
+    # Dialogos ajenos al flujo (avisos del sitio)
+    # ------------------------------------------------------------------
+    #
+    # El sitio abre a veces un aviso propio (un dialogo de Headless UI, con su
+    # fondo gris a pantalla completa) justo despues del login o encima del
+    # modal de la selfie. Mientras esta abierto, la pagina ignora todo lo de
+    # debajo: el click en "He llegado" no hace nada y la espera de la foto no
+    # avanza.
+    #
+    # Se cierra como lo cerraria una persona, y SOLO si no es el dialogo del
+    # flujo. El modal de la selfie, el del bloque y el del iframe tienen la
+    # misma X que el aviso, asi que lo que decide es el contenido: un dialogo
+    # que tenga campo de foto, iframe o cualquier texto del flujo es del flujo
+    # y no se toca. Ante la duda, no se cierra.
+    #
+    # Formas de cerrarlo, en orden: un boton que diga cerrar/entendido/mas
+    # tarde (o con aria-label de cerrar), la X sin texto, y Escape solo si el
+    # aviso es el dialogo de mas arriba (Escape cierra el de arriba, y no debe
+    # ser nunca el del flujo). Hay avisos sin X que ignoran Escape (el del
+    # horario de fin de ano, 2026-12-30: solo "Listo"), asi que en un aviso que
+    # no parece del flujo tambien valen "Siguiente" y su unico boton. Nunca se
+    # pulsa uno que pueda hacer algo: "Pagar ahora", "Aceptar", "Renovar"...
+
+    # Dos excepciones a "cualquier texto del flujo es del flujo", ambas solo si
+    # el dialogo no pide ningun dato y trae boton de cerrar:
+    #
+    # - El cartel "Verificacion facial por video" (diagnostico 2026-12-30): es
+    #   propaganda, pero habla de fotos y verificacion. `.vp-stage` es su
+    #   animacion, y lo delata tambien en otros idiomas.
+    # - `antes_de_empezar`: si todavia no se pulso la accion, ningun dialogo
+    #   puede ser del flujo, diga lo que diga. (Una carga en curso no se toca.)
+
+    _JS_CERRAR_DIALOGOS_AJENOS = r"""(antesDeEmpezar) => {
+        const normalizar = (t) => (t || '').normalize('NFD').replace(/[̀-ͯ]/g, '')
+            .replace(/[\u2018\u2019\u02bc]/g, "'")
+            .toLowerCase().replace(/\s+/g, ' ').trim();
+        const DEL_FLUJO = /selfie|foto|photo|he llegado|llegue|i'?ve arrived|i'?m here|cheguei|continuar|continue|pago|estacion|station|bloque|block|duracion|verificaci|propietario|owner|cuenta prestada|cuenta propia|validamos|subiendo|cargando|instant|verific|valid|proces|loading|carregando|enviando|uploading|analiz|analis|aguarde|espera|\bwait|estacao|duracao|bloco|\bvalor\b|\bconta\b/;
+        const CERRAR = /^(cerrar|close|entendido|ok|okay|vale|mas tarde|ahora no|no gracias|not now|later|x|×|✕|✖|listo|perfecto|genial|de acuerdo|ya entendi|omitir|saltar|done|got it|great|perfect|dismiss|skip|pronto|entendi|fechar|agora nao|mais tarde)$/;
+        const AVANZAR = /^(siguiente|next|proximo|seguinte)$/;
+        const HACE_ALGO = /pag|compr|renov|renew|suscri|subscri|assin|acept|accept|aceit|agree|activ|ativ|elimin|borr|delete|excluir|confirm|envi|send|submit|guard|save|salvar|cambi|change|mudar|upgrade|\bplan|\bpay|\bbuy|probar|\btry|descarg|download|baixar|instal|permit|allow|\bir\b|abrir|open|iniciar|start|cerrar sesion|log ?out|sair/;
+        const etiqueta = (b) => normalizar(b.innerText).replace(/^[¡!¿?\s]+|[!?.\s]+$/g, '');
+        const tieneTamano = (el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        // El div[role=dialog] del sitio no ocupa nada: todo su contenido es
+        // position:fixed. Se mira el y sus hijos directos.
+        const visible = (el) => {
+            const s = getComputedStyle(el);
+            if (s.visibility === 'hidden' || s.display === 'none') return false;
+            return tieneTamano(el) || Array.from(el.children).some(tieneTamano);
+        };
+        const abiertos = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'))
+            .filter((d) => !d.parentElement || !d.parentElement.closest('[role="dialog"], [aria-modal="true"]'))
+            .filter((d) => d.getAttribute('data-headlessui-state') !== 'closed' && visible(d));
+        const cerrados = [];
+        abiertos.forEach((dialogo, indice) => {
+            const texto = normalizar(dialogo.innerText);
+            if (dialogo.querySelector('input[type="file"], iframe')) return;
+            // Sin texto es un spinner o una carga del propio flujo: no se toca.
+            if (!texto) return;
+            // Dentro del iframe del flujo, un error es la respuesta del sitio y
+            // la corrida tiene que leerlo.
+            if (window !== window.top && /error|erro\b|fall|fail|falhou|intent|try again|tente|problem|no se pudo|no pudimos|invalid/.test(texto)) return;
+            const pideDatos = dialogo.querySelector('input, select, textarea, video, [role="radio"], [role="switch"]');
+            const esCartel = texto.includes('verificacion facial por video') || dialogo.querySelector('.vp-stage');
+            const pareceDelFlujo = DEL_FLUJO.test(texto);
+            const cargando = /cargando|loading|carregando|espere|aguarde|procesando|processing|\bwait/.test(texto);
+            const permitido = esCartel || (antesDeEmpezar === true && !cargando);
+            if (pareceDelFlujo && (pideDatos || !permitido)) return;
+            const botones = Array.from(dialogo.querySelectorAll('button, [role="button"]')).filter(visible);
+            let boton = botones.find((b) => CERRAR.test(etiqueta(b))
+                || /cerrar|close|dismiss/.test(normalizar(b.getAttribute('aria-label'))));
+            let metodo = boton ? 'boton:' + (normalizar(boton.innerText) || 'aria-label') : null;
+            if (!boton) {
+                boton = botones.find((b) => !normalizar(b.innerText) && b.querySelector('svg'));
+                if (boton) metodo = 'x';
+            }
+            if (!boton && !pareceDelFlujo && !pideDatos) {
+                boton = botones.find((b) => AVANZAR.test(etiqueta(b)));
+                if (!boton && botones.length === 1 && !dialogo.querySelector('a[href]')
+                    && etiqueta(botones[0]) && !HACE_ALGO.test(etiqueta(botones[0]))) {
+                    boton = botones[0];
+                }
+                if (boton) metodo = 'boton:' + etiqueta(boton);
+            }
+            if (boton) {
+                boton.click();
+            } else if (pareceDelFlujo) {
+                return;
+            } else if (indice === abiertos.length - 1) {
+                const tecla = { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true };
+                (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', tecla));
+                metodo = 'escape';
+            } else {
+                metodo = null;
+            }
+            cerrados.push({ texto: (dialogo.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 300), metodo,
+                botones: botones.map((b) => etiqueta(b) || b.getAttribute('aria-label') || 'icono').slice(0, 6).join(' | ') });
+        });
+        return cerrados;
+    }"""
+
+    @staticmethod
+    def _pagina_de(raiz):
+        """La Page de una raiz que puede ser Page, Frame o Locator."""
+
+        pagina = getattr(raiz, "page", None)
+        if pagina is not None and not callable(pagina):
+            return pagina
+        return raiz
+
+    # "Auto He llegado" programa marcados automaticos: no es "He llegado".
+    _AUTO_HE_LLEGADO = (
+        "auto he llegado", "auto i'm here", "auto i've arrived",
+        "auto i arrived", "auto eu cheguei", "auto cheguei",
+    )
+    # Si tras este rato no se abrio nada, el click de la accion se perdio.
+    _REPETIR_ACCION_TRAS_S = 4.0
+    _MAX_REPETICIONES_DE_ACCION = 3
+
+    def _recuadros_del_flujo(self, pagina) -> list:
+        """Iframes donde el sitio monta su flujo y puede sacar tambien avisos."""
+
+        return []
+
+    def _despejar_avisos_del_panel(self, page) -> None:
+        """Cierra los avisos que salen al entrar, que a veces vienen en cadena."""
+
+        for _ in range(8):
+            if not self._cerrar_dialogos_ajenos(page, momento="panel", antes_de_empezar=True):
+                return
+
+    def _hay_dialogo_abierto(self, page) -> bool:
+        try:
+            return bool(
+                page.evaluate(
+                    """() => Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'))
+                        .some((d) => d.getAttribute('data-headlessui-state') !== 'closed'
+                            && getComputedStyle(d).display !== 'none')"""
+                )
+            )
+        except Exception:  # noqa: BLE001 - ante la duda no se vuelve a pulsar
+            return True
+
+    def _cerrar_dialogos_ajenos(self, raiz, *, momento: str, antes_de_empezar: bool = False) -> int:
+        """Cierra los avisos del sitio que no son el dialogo del flujo. Nunca lanza.
+
+        Devuelve cuantos intento cerrar. Cada uno queda en la linea de tiempo
+        CON SU TEXTO: es la unica forma de saber que avisos saca el sitio.
+        """
+
+        if raiz is None:
+            return 0
+        try:
+            pagina = self._pagina_de(raiz)
+            cerrados = pagina.evaluate(self._JS_CERRAR_DIALOGOS_AJENOS, antes_de_empezar) or []
+        except Exception:  # noqa: BLE001 - cerrar avisos es un extra, nunca un bloqueo
+            return 0
+        if momento != "final_submit":
+            with suppress(Exception):
+                for recuadro in self._recuadros_del_flujo(pagina):
+                    # Dentro del recuadro la accion ya empezo: regla estricta.
+                    cerrados += recuadro.evaluate(self._JS_CERRAR_DIALOGOS_AJENOS, False) or []
+        registrar_en_linea = getattr(self, "_record_timeline_event", None)
+        for dialogo in cerrados:
+            evento = "dialogo_ajeno_cerrado" if dialogo.get("metodo") else "dialogo_ajeno_sin_cierre"
+            if callable(registrar_en_linea):
+                registrar_en_linea(evento, momento=momento, **dialogo)
+            self._record_run_stat(evento, momento=momento, **dialogo)
+        if any(d.get("metodo") for d in cerrados):
+            # Headless UI cierra con una transicion: hasta que acaba, el fondo
+            # gris sigue capturando clicks.
+            with suppress(Exception):
+                pagina.wait_for_timeout(400)
+        return len(cerrados)
 
     # ------------------------------------------------------------------
     # Selector "Cuenta prestada" / "Cuenta propia"
@@ -991,6 +1162,188 @@ class BaseSite(ABC):
         self._quitar_marca_de_opcion(root)
         return "no_confirmado"
 
+    # --- Verificacion del propietario por video ---------------------------
+    #
+    # El dialogo del propietario trae tres opciones de acordeon. La de video
+    # ("Verificacion automatica de video") se despliega con su propio
+    # "Continuar": activo si la cuenta ya tiene las 3 selfies del dueno
+    # guardadas, apagado si no ("Guarda las 3 selfies para continuar"). Con
+    # el boton activo se usa el video; apagado, se omite como siempre.
+    #
+    # El boton se busca DENTRO de la caja de la opcion de video, nunca en
+    # todo el dialogo: "Continuar con selfie" es el de omitir, y la fila
+    # "Elegir 3 fotos" abre el selector de archivos del sistema y no debe
+    # pulsarse jamas.
+
+    _PATRON_VIDEO_DEL_PROPIETARIO = (
+        r"verificaci[oó]n\s+autom[aá]tica\s+de\s+v[ií]deo"
+        r"|automatic\s+video\s+verification"
+        r"|verifica[cç][aã]o\s+autom[aá]tica\s+de\s+v[ií]deo"
+    )
+    # Cuanto se espera a que el "Continuar" del video se pinte y se encienda
+    # tras desplegar la opcion (las miniaturas llegan un poco despues).
+    _BOTON_DEL_VIDEO_MS = 2_500
+    # Si sale apagado con "Guarda las 3 selfies", basta con este margen.
+    _BOTON_DEL_VIDEO_APAGADO_MS = 800
+    # Tras pulsar "Continuar" en el video el sitio verifica al dueno antes de
+    # pedir la selfie, y eso tarda de 3 a 4 minutos. 6 de margen.
+    ESPERA_TRAS_VIDEO_MS = 360_000
+    # Cada cuanto se avisa en el panel de que se sigue esperando.
+    AVISO_ESPERA_VIDEO_S = 15
+    # Cada cuanto se mira si ya salio la selfie durante esa espera larga.
+    SONDEO_VIDEO_MS = 500
+
+    def _mientras_verifica_el_video(self, raiz, *, empezo: float, ultimo_aviso: float, progress_callback) -> float:
+        """Una vuelta de la espera larga del video. Devuelve el ultimo aviso.
+
+        Cierra avisos ajenos del sitio (en 4 minutos pueden salir) y cada
+        `AVISO_ESPERA_VIDEO_S` dice en el panel cuanto lleva, para que no
+        parezca colgado.
+        """
+
+        self._cerrar_dialogos_ajenos(raiz, momento="espera_video")
+        ahora = monotonic()
+        if ahora - ultimo_aviso < self.AVISO_ESPERA_VIDEO_S:
+            return ultimo_aviso
+        segundos = int(ahora - empezo)
+        self.emit_progress(
+            progress_callback,
+            phase="account_selection",
+            message=f"Verificacion por video en curso ({segundos // 60}:{segundos % 60:02d}). Suele tardar 3-4 minutos.",
+        )
+        return ahora
+
+    _JS_BOTON_DEL_VIDEO = r"""(doc, [patron, marca]) => {
+        const titulo = new RegExp(patron, 'i');
+        const texto = (e) => ((e && e.textContent) || '').replace(/\s+/g, ' ').trim();
+        const visible = (e) => {
+            try {
+                const caja = e.getBoundingClientRect();
+                const estilo = e.ownerDocument.defaultView.getComputedStyle(e);
+                return caja.width > 1 && caja.height > 1
+                    && estilo.visibility !== 'hidden' && estilo.display !== 'none';
+            } catch (_) { return false; }
+        };
+        try {
+            for (const viejo of doc.querySelectorAll('[' + marca + ']')) viejo.removeAttribute(marca);
+        } catch (_) { /* se sigue */ }
+        const opcion = [...doc.querySelectorAll('button, [role="button"]')]
+            .find((b) => titulo.test(texto(b)));
+        if (!opcion) return { estado: 'sin_opcion' };
+        const caja = opcion.parentElement;
+        if (!caja) return { estado: 'sin_caja' };
+        const seguir = /^(continuar|continue|seguir|siguiente|next)\b/i;
+        const boton = [...caja.querySelectorAll('button, [role="button"]')]
+            .filter((b) => b !== opcion && !opcion.contains(b) && visible(b))
+            .find((b) => seguir.test(texto(b)) && !/selfie/i.test(texto(b)));
+        if (!boton) return { estado: 'sin_boton', expandida: opcion.getAttribute('aria-expanded') };
+        const clases = typeof boton.className === 'string' ? boton.className : '';
+        const pide_fotos = /guarda\s+las\s+(3|tres)\s+selfies|save\s+(the\s+)?(3|three)\s+selfies|salve\s+as\s+(3|tr[eê]s)\s+selfies/i
+            .test(texto(caja));
+        const apagado = Boolean(boton.disabled)
+            || boton.getAttribute('aria-disabled') === 'true'
+            || pide_fotos;
+        if (apagado) {
+            return { estado: 'apagado', pide_fotos: pide_fotos, disabled: Boolean(boton.disabled),
+                     clases: clases.slice(0, 120) };
+        }
+        try { boton.setAttribute(marca, '1'); } catch (_) { return { estado: 'sin_marca' }; }
+        return { estado: 'listo', texto: texto(boton).slice(0, 40) };
+    }"""
+
+    def _titulos_del_propietario(self) -> tuple[str, ...]:
+        """Solo los TITULOS del dialogo del propietario, sin sus botones.
+
+        "Continuar con selfie" y compania ya se buscan como botones; aqui
+        interesa reconocer el dialogo aunque no muestre ninguno de ellos.
+        """
+
+        import re as _re
+
+        return tuple(
+            texto
+            for texto in self._selectors.owner_verification_texts
+            if _re.search(r"propietari|propriet|owner account", texto, _re.I)
+        )
+
+    def _estado_del_boton_del_video(self, root) -> dict:
+        """{'estado': 'listo'|'apagado'|'sin_boton'|'sin_opcion'|...}. Nunca lanza."""
+
+        with suppress(Exception):
+            ficha = self._evaluar_en_la_raiz(
+                root,
+                self._JS_BOTON_DEL_VIDEO,
+                [self._PATRON_VIDEO_DEL_PROPIETARIO, self._MARCA_DE_OPCION],
+            )
+            if isinstance(ficha, dict):
+                return ficha
+        return {"estado": "error"}
+
+    def _intentar_verificacion_por_video(self, root, *, progress_callback=None) -> bool:
+        """Elige la verificacion por video y pulsa su "Continuar" si esta activo.
+
+        True solo si se pulso el "Continuar" del video. False en cualquier otro
+        caso -sin opcion de video, boton apagado porque faltan las fotos, o
+        no se encontro-, y entonces quien llama sigue omitiendo como siempre.
+        Nunca lanza por no encontrar algo; solo el click en si puede fallar.
+        """
+
+        resultado = self._elegir_opcion(
+            root, self._PATRON_VIDEO_DEL_PROPIETARIO, evento="verificacion_por_video"
+        )
+        if resultado == "ausente":
+            return False
+
+        empezo = monotonic()
+        limite = empezo + self._BOTON_DEL_VIDEO_MS / 1000
+        ficha: dict = {}
+        while True:
+            ficha = self._estado_del_boton_del_video(root)
+            if ficha.get("estado") == "listo" or monotonic() >= limite:
+                break
+            # Apagado y pidiendo las 3 selfies es una respuesta, no un "aun
+            # no ha cargado": tras un margen corto se pasa a omitir.
+            if (
+                ficha.get("estado") == "apagado"
+                and ficha.get("pide_fotos")
+                and monotonic() - empezo >= self._BOTON_DEL_VIDEO_APAGADO_MS / 1000
+            ):
+                break
+            # Un Locator no tiene wait_for_timeout; su pagina si.
+            esperar = getattr(root, "wait_for_timeout", None) or getattr(
+                getattr(root, "page", None), "wait_for_timeout", None
+            )
+            with suppress(Exception):
+                esperar(150)
+
+        self._capturar(root, "boton_del_video", **{k: v for k, v in ficha.items() if k != "texto"})
+        if ficha.get("estado") != "listo":
+            self._quitar_marca_de_opcion(root)
+            self._anotar("verificacion_por_video_no_disponible", **ficha)
+            self.emit_progress(
+                progress_callback,
+                phase="account_selection",
+                message="Verificacion por video sin fotos del dueno: se omite la verificacion.",
+            )
+            return False
+
+        boton = root.locator(f"[{self._MARCA_DE_OPCION}]").first
+        self.emit_progress(
+            progress_callback,
+            phase="account_selection",
+            message="Verificacion del propietario: usando la verificacion automatica de video.",
+        )
+        try:
+            self._click_locator_fast_or_resilient(
+                boton,
+                phase="account_selection",
+                error_message="No se pudo presionar 'Continuar' en la verificacion por video.",
+            )
+        finally:
+            self._quitar_marca_de_opcion(root)
+        self._anotar("verificacion_por_video_continuar")
+        return True
+
     @staticmethod
     def _radio_esta_marcado(opcion):
         """True, False o None si no se pudo saber. None NO es False."""
@@ -1231,6 +1584,53 @@ class BaseSite(ABC):
     # Presupuesto para esperar a que el boton final quede visible/habilitado. Esta
     # espera SI es reintentable: ocurre antes de enviar nada al sitio.
     FINAL_CLICK_READY_TIMEOUT_MS = 1_500
+    # Cuanto se sondea, ANTES de marcar nada, a que el boton final se pueda
+    # pulsar (habilitado y sin nada encima). Nada se ha enviado todavia.
+    FINAL_CLICK_CLICKABLE_TIMEOUT_S = 15.0
+    FINAL_CLICK_TRIAL_TIMEOUT_MS = 800
+    FINAL_CLICK_TRIAL_PAUSE_MS = 250
+    MENSAJE_BOTON_NO_PULSABLE = "El botón 'He llegado' está deshabilitado o tapado; no se pulsó."
+
+    @staticmethod
+    def _admite_trial(button) -> bool:
+        """Solo un click con parametro `trial` explicito sirve para ensayar sin pulsar."""
+
+        try:
+            return "trial" in inspect.signature(button.click).parameters
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    def _error_boton_no_pulsable(self) -> Exception:
+        # Importado aqui: sitio_de_bloques importa este modulo. Sus `except`
+        # convierten este error en `failed` en fase final_submit.
+        from automation.sitio_de_bloques import ErrorDeFlujo
+
+        return ErrorDeFlujo("final_submit", self.MENSAJE_BOTON_NO_PULSABLE)
+
+    def _esperar_boton_pulsable(self, button, *, page=None) -> None:
+        """Comprueba con `trial=True` (no pulsa) que el click final puede salir.
+
+        Sin esto se marcaba la corrida como pulsada y el click expiraba contra un
+        boton deshabilitado o tapado: cero clicks y minutos de espera. Lanza si
+        no hay forma; como no se despacho nada, es seguro reintentar la corrida.
+        """
+
+        if not self._admite_trial(button):
+            return
+        limite = monotonic() + self.FINAL_CLICK_CLICKABLE_TIMEOUT_S
+        while True:
+            self._raise_if_cancelled()
+            try:
+                button.click(trial=True, timeout=self.FINAL_CLICK_TRIAL_TIMEOUT_MS)
+                return
+            except Exception:  # noqa: BLE001 - todavia no se puede pulsar
+                pass
+            if monotonic() >= limite:
+                raise self._error_boton_no_pulsable()
+            self._cerrar_dialogos_ajenos(page if page is not None else button, momento="final_submit")
+            self._apartar_lo_que_tape(button)
+            with suppress(Exception):
+                page.wait_for_timeout(self.FINAL_CLICK_TRIAL_PAUSE_MS)
 
     def _try_fast_click_final_from_flow_context(
         self,
@@ -1272,6 +1672,7 @@ class BaseSite(ABC):
             remember_candidate(context=context, button=button, page=page, source=source)
         self._mark_phase_timing("block_visual_detected", source=source, url=page_url)
         self._record_run_stat("block_visual_detected", source=source, url=page_url)
+        self._esperar_boton_pulsable(button, page=page)
         self.emit_progress(progress_callback, phase="final_submit", message="bloque detectado por boton final: click inmediato")
         self._mark_phase_timing("final_click_started", source=source, url=page_url)
         self._record_run_stat("final_click_started", source=source, url=page_url)

@@ -15,6 +15,7 @@ telefono de la cuenta y lo que el sitio muestre en ese momento.
 
 from __future__ import annotations
 
+import re
 from contextlib import suppress
 from datetime import datetime, timezone
 from hashlib import sha1
@@ -53,6 +54,28 @@ TERMINOS_DE_INTERES = (
     "He llegado",
     "selfie",
 )
+
+# Campos cuyo `value` no puede salir en el HTML exportado: contrasena (aunque
+# este en "mostrar", por eso tambien por nombre) y telefono.
+CAMPOS_SECRETOS = ", ".join(
+    (
+        "input[type='password' i]",
+        "input[name*='password' i]",
+        "input[id*='password' i]",
+        "input[autocomplete*='password' i]",
+        "input[type='tel' i]",
+        "input[name*='phone' i]",
+        "input[id*='phone' i]",
+    )
+)
+
+# Query y fragmento de una URL: ahi viajan los `?token=`.
+_URL_CON_QUERY_RE = re.compile(r"(https?://[^\s?#'\"]*)[?#][^\s'\"]*")
+
+
+def _sin_query(valor):
+    return _URL_CON_QUERY_RE.sub(r"\1", valor) if isinstance(valor, str) else valor
+
 
 # Topes. Un diagnostico que llena el disco o se come la memoria de la
 # corrida deja de ser una ayuda.
@@ -163,7 +186,17 @@ _JS_CUERPO = r"""
     try {
         // Si hay un dialogo abierto, interesa SU html, no el de media pagina.
         const dialogo = doc.querySelector('[role="dialog"], dialog, [aria-modal="true"]');
-        html = (dialogo || doc.body || doc.documentElement || {}).outerHTML || '';
+        const raiz = dialogo || doc.body || doc.documentElement;
+        // Se limpia una COPIA en un documento aparte: la pagina viva no se toca.
+        const copia = doc.implementation.createHTMLDocument('').importNode(raiz, true);
+        for (const e of [copia, ...copia.querySelectorAll('*')]) {
+            if (e.matches(opciones.secretos)) e.removeAttribute('value');
+            for (const atributo of ['href', 'src', 'action', 'formaction', 'poster']) {
+                const valor = e.getAttribute(atributo);
+                if (valor && !valor.startsWith('data:')) e.setAttribute(atributo, valor.split(/[?#]/)[0]);
+            }
+        }
+        html = copia.outerHTML || '';
     } catch (_) { html = ''; }
     return {
         url: (doc.defaultView && doc.defaultView.location) ? String(doc.defaultView.location.href) : '',
@@ -200,7 +233,7 @@ class DiagnosticRecorder:
         try:
             datos = self._leer(root)
         except Exception as exc:  # noqa: BLE001
-            self._fallos.append({"momento": momento, "error": f"{type(exc).__name__}: {exc}"})
+            self._fallos.append({"momento": momento, "error": _sin_query(f"{type(exc).__name__}: {exc}")})
             return
         if datos is None:
             self._fallos.append({"momento": momento, "error": "la raiz no se pudo leer"})
@@ -213,12 +246,13 @@ class DiagnosticRecorder:
             return
         self._ultima_firma = firma
 
+        datos["url"] = _sin_query(datos.get("url", ""))
         datos["momento"] = momento
         datos["instante"] = datetime.now(timezone.utc).isoformat()
         datos["ms_desde_el_inicio"] = int((monotonic() - self._inicio) * 1000)
         datos["raiz"] = type(root).__name__
         if contexto:
-            datos["contexto"] = contexto
+            datos["contexto"] = {clave: _sin_query(valor) for clave, valor in contexto.items()}
         self._capturas.append(datos)
         if len(self._capturas) > self._max_capturas:
             # Se tira por el medio, no por el principio: el arranque y el
@@ -232,6 +266,7 @@ class DiagnosticRecorder:
             "lineas": MAX_LINEAS_DE_TEXTO,
             "terminos": list(TERMINOS_DE_INTERES),
             "max_html": MAX_HTML,
+            "secretos": CAMPOS_SECRETOS,
         }
         # Un Locator recibe su elemento como primer argumento; una Page o un
         # Frame reciben el argumento directamente. Son dos firmas distintas y

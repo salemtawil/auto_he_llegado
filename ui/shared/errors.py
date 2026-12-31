@@ -31,3 +31,19 @@ def safe_error_summary(exc: BaseException, *, context: str = "") -> str:
     if isinstance(exc, ErrorParaElAgente):
         return str(exc)
     return type(exc).__name__
+
+
+def mensaje_de_error_de_video(exc: BaseException) -> str:
+    """El texto que ve el agente cuando el envio del video falla.
+
+    Un `ErrorParaElAgente` ya esta escrito para el: video repetido, demasiado
+    corto, etc. Ponerle delante "Revisa tu conexion" lo mandaba a buscar un
+    problema de red que no existe. Ese consejo queda para los fallos de verdad.
+    """
+
+    if isinstance(exc, ErrorParaElAgente):
+        return f"No se pudo enviar el video: {safe_error_summary(exc, context='envio de video')}"
+    return (
+        "No se pudo enviar el video. Revisa tu conexión y vuelve a intentar. "
+        f"({safe_error_summary(exc, context='envio de video')})"
+    )

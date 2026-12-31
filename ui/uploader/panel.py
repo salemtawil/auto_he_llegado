@@ -190,6 +190,20 @@ class UploaderPanel(ctk.CTkFrame):
         self.pool_menu.set(self._POOL_LOADING)
         self.pool_menu.grid(row=0, column=1, padx=(12, 0), sticky="w")
 
+        # Solo aparece si la lista de pools no se pudo usar.
+        self.retry_pools_button = ctk.CTkButton(
+            pool_row,
+            text="Reintentar",
+            command=self._retry_pool_options,
+            fg_color=SECONDARY_BUTTON,
+            hover_color=SECONDARY_BUTTON_HOVER,
+            text_color=TEXT_PRIMARY,
+            corner_radius=12,
+            width=104,
+        )
+        self.retry_pools_button.grid(row=0, column=2, padx=(12, 0), sticky="e")
+        self.retry_pools_button.grid_remove()
+
         # El pool activo y el destino de la carga son cosas distintas: se
         # muestran por separado para que no se confundan.
         self.active_pool_label = ctk.CTkLabel(
@@ -264,6 +278,20 @@ class UploaderPanel(ctk.CTkFrame):
         self._start_pool_poller()
         thread.start()
 
+    def has_running_job(self) -> bool:
+        return self._is_running
+
+    def _retry_pool_options(self) -> None:
+        self.retry_pools_button.grid_remove()
+        self.pool_menu.configure(values=[self._POOL_LOADING], state="disabled")
+        self.pool_menu.set(self._POOL_LOADING)
+        self.active_pool_label.configure(
+            text="Pool activo (del que consumen las corridas): consultando...",
+            text_color=TEXT_MUTED,
+        )
+        self.pool_hint_label.configure(text="", text_color=TEXT_MUTED)
+        self._load_pool_options_async()
+
     def _fetch_pool_options(self) -> None:
         try:
             targets = self._pool_policy_service.list_upload_targets()
@@ -321,10 +349,11 @@ class UploaderPanel(ctk.CTkFrame):
             self.pool_hint_label.configure(
                 text=(
                     "No se pudo obtener la lista de pools permitidos. "
-                    "Revisa la conexion con Supabase antes de subir."
+                    "Revisa la conexion con Supabase y pulsa Reintentar."
                 ),
                 text_color=ERROR,
             )
+            self.retry_pools_button.grid()
             return
 
         targets, active = value
@@ -357,6 +386,7 @@ class UploaderPanel(ctk.CTkFrame):
                 ),
                 text_color=ERROR,
             )
+            self.retry_pools_button.grid()
             return
 
         if not self._allowed_pools:
@@ -372,6 +402,7 @@ class UploaderPanel(ctk.CTkFrame):
                 ),
                 text_color=ERROR,
             )
+            self.retry_pools_button.grid()
             return
         # Sin preseleccion: el placeholder obliga a una eleccion explicita.
         self.pool_menu.configure(

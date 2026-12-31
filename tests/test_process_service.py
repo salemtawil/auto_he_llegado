@@ -719,7 +719,9 @@ def test_execute_paripe_runs_real_site_and_returns_block_duration() -> None:
     assert paripe_site.execute_calls[0][1].page_name == "Paripe"
 
 
-def test_execute_paripe_uses_extension_engine_when_configured() -> None:
+def test_un_extension_guardado_se_corre_con_el_motor_tradicional() -> None:
+    """El motor de extension se elimino: una config vieja no debe romper la corrida."""
+
     class ExtensionConfigService(StubLocalConfigService):
         def load(self) -> LocalConfig:
             config = super().load()
@@ -753,9 +755,9 @@ def test_execute_paripe_uses_extension_engine_when_configured() -> None:
         )
     )
 
-    assert result.execution_mode == "extension"
-    assert paripe_site.execute_calls[0][0] == "extension"
-    assert paripe_site.execute_calls[0][1].execution_mode == "extension"
+    assert result.execution_mode == "traditional"
+    assert paripe_site.execute_calls[0][0] == "traditional"
+    assert paripe_site.execute_calls[0][1].execution_mode == "traditional"
 
 
 def test_execute_paripe_keeps_instant_action_name_in_results() -> None:

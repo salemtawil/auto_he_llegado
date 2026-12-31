@@ -90,7 +90,7 @@ class GoogleDriveVideoDeliveryService:
         )
         response = None
         while response is None:
-            _status, response = request.next_chunk()
+            _status, response = request.next_chunk(num_retries=5)
 
         file_id = str(response.get("id") or "")
         if not file_id:

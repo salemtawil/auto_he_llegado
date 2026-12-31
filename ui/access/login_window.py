@@ -13,8 +13,12 @@ from services.access_service import AccessService, AccessSnapshot
 from services.auth_context import AuthSession
 from services.background_video_status import set_video_status
 from services.login_credentials_store import LoginCredentialsStore
-from services.video_contribution_service import VideoContributionProgress, VideoContributionService
-from ui.shared.errors import safe_error_summary
+from services.video_contribution_service import (
+    VideoContributionProgress,
+    VideoContributionService,
+    mensaje_de_video_procesado,
+)
+from ui.shared.errors import mensaje_de_error_de_video
 from ui.shared.plazos import texto_de_plazo
 from ui.theme import (
     ACCENT,
@@ -574,11 +578,7 @@ class LoginWindow(ctk.CTk):
                 ),
             )
             photo_count = result.candidates_uploaded
-            message = (
-                f"Video procesado. {photo_count} fotos candidatas listas para revision."
-                if photo_count > 0
-                else "Video enviado a Drive. Admin notificado por Telegram."
-            )
+            message = mensaje_de_video_procesado(result)
             set_video_status(
                 phase="done",
                 message=message,
@@ -589,7 +589,7 @@ class LoginWindow(ctk.CTk):
         except Exception as exc:
             set_video_status(
                 phase="error",
-                message=f"No se pudo completar el envío del video. Revisa tu conexión y vuelve a intentar. ({safe_error_summary(exc, context='envio de video')})",
+                message=mensaje_de_error_de_video(exc),
                 is_error=True,
             )
             return

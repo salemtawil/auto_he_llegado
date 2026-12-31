@@ -37,16 +37,6 @@ def test_el_timeout_de_accion_no_se_llama_de_la_respuesta_final() -> None:
     assert any("timeout general de acciones" in e for e in ETIQUETAS)
 
 
-def test_el_overlay_dice_que_es_solo_del_navegador_manual() -> None:
-    """En una corrida real la extension nunca se carga, asi que no hace nada.
-
-    Solo tiene efecto en los navegadores que abre el admin a mano.
-    """
-
-    assert "overlay visual de extension" not in ETIQUETAS
-    assert any("navegador manual" in e for e in ETIQUETAS)
-
-
 def test_los_paneles_visibles_se_guardan_de_verdad() -> None:
     """Ha pasado antes: un campo que el dialogo recoge y el guardado pierde."""
 

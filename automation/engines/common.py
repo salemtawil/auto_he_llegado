@@ -19,15 +19,6 @@ class SiteAutomationRunner(Protocol):
     ) -> SiteExecutionResult:
         ...
 
-    def execute_extension(
-        self,
-        request: ProcessExecutionRequest,
-        *,
-        local_config: LocalConfig,
-        progress_callback: ProgressEmitter,
-    ) -> SiteExecutionResult:
-        ...
-
 
 @dataclass(frozen=True)
 class RegisteredSiteRunner:

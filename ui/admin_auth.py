@@ -149,7 +149,8 @@ def is_admin_password_valid(password: str, settings: Settings | None = None) -> 
     expected = (settings or get_settings()).admin_access_password or ""
     if not expected:
         return False
-    return hmac.compare_digest(str(password or ""), expected)
+    # En bytes: con `str`, compare_digest lanza TypeError ante una ñ o tilde.
+    return hmac.compare_digest(str(password or "").encode("utf-8"), expected.encode("utf-8"))
 
 
 def request_admin_access(

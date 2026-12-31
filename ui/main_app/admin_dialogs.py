@@ -3,15 +3,17 @@ from __future__ import annotations
 import json
 import threading
 
+from tkinter import messagebox
+
 import customtkinter as ctk
 
 from services.photo_cleanup_service import PhotoCleanupService
 from services.storage_health_service import StorageHealthService
 from ui.main_app.current_result_panel import CurrentResultPanel
-from ui.main_app.extension_status_panel import ExtensionStatusPanel
 from ui.main_app.photo_review_panel import PhotoReviewPanel
 from ui.main_app.activity_panel import ActivityPanel
 from ui.main_app.user_access_panel import UserAccessPanel
+from ui.repintado import VentanaEmergente, sin_repintar
 from ui.shared.dialogs import confirm_destructive_action
 from ui.shared.errors import safe_error_summary
 from ui.theme import (
@@ -40,7 +42,7 @@ from config.features import (
 from ui.uploader.panel import UploaderPanel
 
 
-class AdminPasswordDialog(ctk.CTkToplevel):
+class AdminPasswordDialog(VentanaEmergente):
     def __init__(self, master, on_submit, **kwargs) -> None:
         super().__init__(master, fg_color=APP_BG, **kwargs)
         self._on_submit = on_submit
@@ -139,13 +141,14 @@ class AdminPasswordDialog(ctk.CTkToplevel):
         self._on_submit(self.password_entry.get())
 
 
-class AdminUploaderDialog(ctk.CTkToplevel):
+class AdminUploaderDialog(VentanaEmergente):
     def __init__(
         self,
         master,
         uploader_service=None,
         on_test_log=None,
         diagnostics_provider=None,
+        form_data_reader=None,
         on_refresh_diagnostics=None,
         on_export_debug=None,
         photo_cleanup_service=None,
@@ -158,6 +161,12 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         self.minsize(900, 620)
         self._on_test_log = on_test_log
         self._diagnostics_provider = diagnostics_provider
+        self._form_data_reader = form_data_reader
+        self._uploader_panel = None
+        self._photo_review_panel = None
+        self._user_access_panel = None
+        self._cleanup_task_running = False
+        self.protocol("WM_DELETE_WINDOW", self._handle_close)
         self._on_refresh_diagnostics = on_refresh_diagnostics
         self._on_export_debug = on_export_debug
         self._photo_cleanup_service = photo_cleanup_service or PhotoCleanupService()
@@ -202,6 +211,33 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         self.tabs.configure(command=self._handle_tab_selected)
         self.after(80, self._handle_tab_selected)
 
+    def running_jobs(self) -> list[str]:
+        """Trabajos en marcha en esta ventana, para avisar antes de cerrar."""
+
+        jobs = []
+        if self._uploader_panel is not None and self._uploader_panel.has_running_job():
+            jobs.append("una carga de fotos")
+        if self._cleanup_running or self._cleanup_task_running:
+            jobs.append("una limpieza o auditoría de fotos")
+        if self._photo_review_panel is not None and self._photo_review_panel.has_running_job():
+            jobs.append("una aprobación o borrado de fotos")
+        if self._user_access_panel is not None and self._user_access_panel.has_running_job():
+            jobs.append("un cambio de usuarios (aprobación o borrado)")
+        return jobs
+
+    def _handle_close(self) -> None:
+        jobs = self.running_jobs()
+        if jobs and not messagebox.askyesno(
+            "Cerrar Admin",
+            f"Todavía está en curso: {', '.join(jobs)}.\n\n"
+            "Si cierras esta ventana el trabajo puede quedar a medias y no verás el resultado.\n\n"
+            "¿Cerrar de todos modos?",
+            parent=self,
+            default=messagebox.NO,
+        ):
+            return
+        self.destroy()
+
     def _build_lazy_tab_placeholder(self, master, tab_name: str) -> None:
         master.grid_columnconfigure(0, weight=1)
         master.grid_rowconfigure(0, weight=1)
@@ -227,6 +263,10 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         ).grid(row=1, column=0, padx=18, pady=(0, 18), sticky="w")
 
     def _handle_tab_selected(self, *_args) -> None:
+        with sin_repintar(self):
+            self._construir_pestana_actual()
+
+    def _construir_pestana_actual(self) -> None:
         tab_name = self.tabs.get()
         if tab_name in self._built_tabs:
             return
@@ -256,7 +296,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
     def _build_user_access_tab(self, master) -> None:
         master.grid_columnconfigure(0, weight=1)
         master.grid_rowconfigure(0, weight=1)
-        panel = UserAccessPanel(master)
+        panel = self._user_access_panel = UserAccessPanel(master)
         panel.grid(row=0, column=0, sticky="nsew")
 
     def _build_upload_tab(self, master, uploader_service) -> None:
@@ -322,7 +362,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
             sticky="ew",
         )
 
-        panel = UploaderPanel(
+        panel = self._uploader_panel = UploaderPanel(
             master,
             uploader_service=uploader_service,
             title_text="Carga integrada de fotos",
@@ -378,7 +418,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
             )
             return
         master.grid_rowconfigure(0, weight=1)
-        panel = PhotoReviewPanel(master)
+        panel = self._photo_review_panel = PhotoReviewPanel(master)
         panel.grid(row=0, column=0, sticky="nsew")
 
 
@@ -921,7 +961,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         master.grid_columnconfigure(0, weight=1)
         master.grid_rowconfigure(0, weight=1)
 
-        # El contenido (resultado + estado de extension + payload tecnico) es mas
+        # El contenido (resultado + payload tecnico) es mas
         # alto que la pestaña, y sin contenedor con scroll la parte de abajo
         # quedaba inalcanzable. Mismo patron que "Limpieza fotos".
         scroll = ctk.CTkScrollableFrame(
@@ -1015,15 +1055,10 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         content.grid(row=1, column=0, sticky="nsew")
         content.grid_columnconfigure(0, weight=1)
         content.grid_rowconfigure(0, weight=1)
-        content.grid_rowconfigure(1, weight=1)
 
         self.result_panel = CurrentResultPanel(content)
         self.result_panel.grid(row=0, column=0, pady=(0, 10), sticky="ew")
         self.result_panel.set_compact_layout(False)
-
-        self.extension_panel = ExtensionStatusPanel(content)
-        self.extension_panel.grid(row=1, column=0, sticky="nsew")
-        self.extension_panel.set_compact_layout(False)
 
         technical = ctk.CTkFrame(
             master,
@@ -1068,10 +1103,16 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         self._diagnostics_loading = True
         self.refresh_diag_button.configure(state="disabled", text="Cargando...")
         self.summary_label.configure(text="Cargando diagnóstico...")
+        # Los formularios se leen aqui, en el hilo de la interfaz.
+        try:
+            args = (self._form_data_reader(),) if self._form_data_reader is not None else ()
+        except Exception as exc:  # noqa: BLE001
+            self._finish_refresh_diagnostics_error(exc)
+            return
 
         def worker() -> None:
             try:
-                payload = self._diagnostics_provider() or {}
+                payload = self._diagnostics_provider(*args) or {}
                 self.after(0, lambda current_payload=payload: self._finish_refresh_diagnostics(current_payload))
             except Exception as exc:
                 self.after(0, lambda error=exc: self._finish_refresh_diagnostics_error(error))
@@ -1101,7 +1142,6 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         self._current_snapshot = {}
         self.summary_label.configure(text=summary_text)
         self.result_panel.set_placeholder()
-        self.extension_panel.set_placeholder()
         self._apply_payload({})
 
     def mark_diagnostics_stale(self) -> None:
@@ -1127,12 +1167,6 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         else:
             self.result_panel.set_placeholder()
 
-        self.extension_panel.set_status(
-            session_active=bool(snapshot.get("session_active")),
-            extension_requested=bool(snapshot.get("extension_requested")),
-            flow_engine=str(snapshot.get("flow_engine") or "traditional"),
-            session_debug=snapshot.get("session_debug"),
-        )
         if self._payload_visible:
             self._apply_payload(snapshot)
         else:
@@ -1145,8 +1179,6 @@ class AdminUploaderDialog(ctk.CTkToplevel):
             "timeline": snapshot.get("timeline", []),
             "last_final_button_candidate": snapshot.get("last_final_button_candidate", {}),
             "process_debug": snapshot.get("process_debug", {}),
-            "browser_debug": snapshot.get("session_debug", {}),
-            "frames": snapshot.get("frames", []),
         }
         text = json.dumps(payload, indent=2, ensure_ascii=False)
         self.payload_box.configure(state="normal")
@@ -1377,6 +1409,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         if self._cleanup_running:
             return
         self._cleanup_mode = "single"
+        self._cleanup_task_running = True
         self._set_photo_cleanup_busy(True, busy_text=busy_text)
 
         def background() -> None:
@@ -1399,6 +1432,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         if self._cleanup_running:
             return
         self._cleanup_mode = "single"
+        self._cleanup_task_running = True
         self._set_photo_cleanup_busy(True, busy_text=busy_text)
         self.reconcile_cleanup_status_label.configure(text=busy_text, text_color=TEXT_PRIMARY)
 
@@ -1717,6 +1751,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         return mapping.get(kind, str(kind))
 
     def _finish_photo_cleanup_task(self, result_type: str, payload, *, success_text: str) -> None:
+        self._cleanup_task_running = False
         self._set_photo_cleanup_busy(False)
         if result_type == "audit":
             self._apply_photo_cleanup_audit(payload)
@@ -1730,6 +1765,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         self._refresh_photo_cleanup_audit_async()
 
     def _finish_photo_cleanup_task_error(self, exc: Exception) -> None:
+        self._cleanup_task_running = False
         self._set_photo_cleanup_busy(False)
         self.photo_cleanup_status_label.configure(
             text="La limpieza no pudo completarse.",
@@ -1743,6 +1779,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         )
 
     def _finish_reconcile_task(self, result_type: str, payload, *, success_text: str) -> None:
+        self._cleanup_task_running = False
         self._set_photo_cleanup_busy(False)
         if result_type == "reconcile_audit":
             self._apply_reconcile_audit(payload)
@@ -1760,6 +1797,7 @@ class AdminUploaderDialog(ctk.CTkToplevel):
         self._refresh_photo_cleanup_audit_async()
 
     def _finish_reconcile_task_error(self, exc: Exception) -> None:
+        self._cleanup_task_running = False
         self._set_photo_cleanup_busy(False)
         self.reconcile_cleanup_status_label.configure(
             text="La reconciliacion no pudo completarse.",

@@ -30,8 +30,6 @@ def build_settings(tmp_path) -> Settings:
         video_frame_interval_seconds=0.0,
         video_max_candidate_frames=300,
         video_jpeg_quality=88,
-        use_chrome_profile_extension=False,
-        chrome_profile_dir=None,
         chrome_executable_path=None,
     )
 
@@ -62,15 +60,18 @@ class StubClientProvider:
         self.remove_calls: list[tuple[str, str]] = []
         self.remove_files_calls: list[tuple[str, tuple[str, ...]]] = []
 
-    def remove_file(self, *, bucket_name: str, storage_path: str) -> None:
+    # Como el real: devuelve las rutas borradas.
+    def remove_file(self, *, bucket_name: str, storage_path: str) -> list[str]:
         self.remove_calls.append((bucket_name, storage_path))
         if self.remove_error is not None:
             raise self.remove_error
+        return [storage_path]
 
-    def remove_files(self, *, bucket_name: str, storage_paths: list[str]) -> None:
+    def remove_files(self, *, bucket_name: str, storage_paths: list[str]) -> list[str]:
         self.remove_files_calls.append((bucket_name, tuple(storage_paths)))
         if self.remove_error is not None:
             raise self.remove_error
+        return list(storage_paths)
 
 
 class StubRpcClient:

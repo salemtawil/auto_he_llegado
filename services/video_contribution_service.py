@@ -6,6 +6,8 @@ from pathlib import Path
 import shutil
 from time import sleep
 from typing import Callable
+from uuid import uuid4
+import logging
 
 from config.settings import Settings, get_settings
 from core.errors import ErrorParaElAgente
@@ -15,7 +17,10 @@ from services.photo_review_service import PhotoBatchRecord, PhotoReviewService
 from services.telegram_notification_service import TelegramNotificationService
 from services.video_delivery_service import GoogleDriveVideoDeliveryService
 from services.video_fingerprint_service import VideoFingerprintService
-from services.video_frame_extractor import ExtractedFrame, VideoFrameExtractor
+from services.video_frame_extractor import ExtractedFrame, VideoFrameExtractor, clasificar_fotogramas
+
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -31,12 +36,18 @@ class VideoContributionResult:
     batch: PhotoBatchRecord
     frames_extracted: int
     candidates_uploaded: int
+    #: De `candidates_uploaded`, cuantas entraron solas a la reserva (pasaron
+    #: todos los filtros) y cuantas quedaron para revision humana.
+    a_la_reserva: int = 0
+    a_revision: int = 0
 
 
 class VideoContributionService:
     _DB_BATCH_SIZE = 25
     _MAX_CONCURRENT_UPLOADS = 3
     _RETRY_DELAYS_SECONDS = (0.8, 1.6, 3.0)
+    # Fotos por llamada a `registrar_fotos_de_video` (el servidor admite 200).
+    _TANDA_RESERVA = 100
 
     def __init__(
         self,
@@ -55,6 +66,8 @@ class VideoContributionService:
         self._fingerprint_service = fingerprint_service or VideoFingerprintService()
         self._work_dir = self._settings.local_data_dir / "video_frames"
         self._work_dir.mkdir(parents=True, exist_ok=True)
+        # Reparto de la ultima subida: (a la reserva, a revision).
+        self._ultimo_reparto = (0, 0)
 
     # Lotes que no cuentan como "este video ya se subio": su subida nunca
     # llego a buen puerto, asi que el agente tiene que poder reintentarla.
@@ -156,6 +169,7 @@ class VideoContributionService:
 
         frames_extracted = 0
         candidates_uploaded = 0
+        self._ultimo_reparto = (0, 0)
         if extraer_fotogramas:
             # Si la extraccion falla, el video YA esta archivado en Drive y el
             # agente ya cumplio: no se tumba el lote por eso. Se anota y se
@@ -232,6 +246,8 @@ class VideoContributionService:
                 archivado=delivery is not None,
                 candidatas=candidates_uploaded,
                 extraccion_pedida=extraer_fotogramas,
+                a_la_reserva=self._ultimo_reparto[0],
+                a_revision=self._ultimo_reparto[1],
             ),
             current=1,
             total=1,
@@ -240,17 +256,33 @@ class VideoContributionService:
             batch=final_batch,
             frames_extracted=frames_extracted,
             candidates_uploaded=candidates_uploaded,
+            a_la_reserva=self._ultimo_reparto[0],
+            a_revision=self._ultimo_reparto[1],
         )
 
     @staticmethod
-    def _resumen_final(*, archivado: bool, candidatas: int, extraccion_pedida: bool) -> str:
+    def _resumen_final(
+        *,
+        archivado: bool,
+        candidatas: int,
+        extraccion_pedida: bool,
+        a_la_reserva: int = 0,
+        a_revision: int = 0,
+    ) -> str:
         """Lo que se le dice al agente al terminar: lo que paso, no el modo."""
 
         partes = []
         if archivado:
             partes.append("Video guardado y admin notificado")
         if extraccion_pedida:
-            if candidatas:
+            if candidatas and (a_la_reserva or a_revision):
+                detalle = []
+                if a_la_reserva:
+                    detalle.append(f"{a_la_reserva} lista(s) para usar")
+                if a_revision:
+                    detalle.append(f"{a_revision} en revision")
+                partes.append(f"{candidatas} foto(s) sacadas del video: " + ", ".join(detalle))
+            elif candidatas:
                 partes.append(f"{candidatas} foto(s) sacadas del video")
             else:
                 partes.append("no se pudo sacar ninguna foto util del video")
@@ -287,6 +319,26 @@ class VideoContributionService:
                 jpeg_quality=self._settings.video_jpeg_quality,
                 tamano_de_huella=self._settings.video_frame_dedupe_size,
             )
+            if getattr(self._extractor, "detector_de_caras_disponible", True) is False:
+                version = getattr(self._extractor, "version_opencv", "") or "?"
+                _LOG.warning(
+                    "Detector de caras no disponible (OpenCV %s): todas las fotos van a revision.",
+                    version,
+                )
+                self._emit(
+                    progress_callback,
+                    "face_detector_unavailable",
+                    (
+                        f"No se pudo usar el detector de caras (OpenCV {version}); "
+                        "todas las fotos de este video iran a revision."
+                    ),
+                )
+            if getattr(self._extractor, "detector_de_ojos_disponible", True) is False:
+                # Opcional: sin el solo se deja de filtrar ojos cerrados. Al
+                # registro, no al agente: no es nada que el pueda arreglar.
+                _LOG.warning(
+                    "Detector de ojos (MediaPipe) no disponible: no se filtran ojos cerrados."
+                )
             subidas = self._upload_frames(
                 frames,
                 batch_id=batch_id,
@@ -357,7 +409,38 @@ class VideoContributionService:
         user_id: str,
         progress_callback: Callable[[VideoContributionProgress], None] | None,
     ) -> int:
+        """Aptas directo a la reserva; dudosas, como candidatas a revision.
+
+        Si la reserva no acepta las aptas -el SQL que lo permite aun no esta
+        aplicado, o falla- se suben como candidatas: nunca se pierde una foto.
+        """
+
+        clasificacion = clasificar_fotogramas(frames)
+        a_la_reserva, sin_registrar = self._subir_aptas_a_la_reserva(
+            clasificacion.aptas,
+            batch_id=batch_id,
+            progress_callback=progress_callback,
+        )
+        a_revision = self._subir_como_candidatas(
+            [*clasificacion.dudosas, *sin_registrar],
+            batch_id=batch_id,
+            user_id=user_id,
+            progress_callback=progress_callback,
+        )
+        self._ultimo_reparto = (a_la_reserva, a_revision)
+        return a_la_reserva + a_revision
+
+    def _subir_como_candidatas(
+        self,
+        frames: list[ExtractedFrame],
+        *,
+        batch_id: str,
+        user_id: str,
+        progress_callback: Callable[[VideoContributionProgress], None] | None,
+    ) -> int:
         total = len(frames)
+        if total <= 0:
+            return 0
         uploaded_count = 0
         pending_candidates: list[dict] = []
         max_workers = min(self._MAX_CONCURRENT_UPLOADS, max(total, 1))
@@ -376,7 +459,7 @@ class VideoContributionService:
                 self._emit(
                     progress_callback,
                     "uploading",
-                    f"Subiendo foto candidata {index} de {total}...",
+                    f"Subiendo foto para revision {index} de {total}...",
                     current=index,
                     total=total,
                 )
@@ -386,6 +469,95 @@ class VideoContributionService:
         if pending_candidates:
             self._flush_candidates(pending_candidates)
         return uploaded_count
+
+    def _subir_aptas_a_la_reserva(
+        self,
+        frames: list[ExtractedFrame],
+        *,
+        batch_id: str,
+        progress_callback: Callable[[VideoContributionProgress], None] | None,
+    ) -> tuple[int, list[ExtractedFrame]]:
+        """Sube las aptas a `available/` y las registra en la reserva.
+
+        Devuelve (registradas, las que NO quedaron en la reserva). Estas
+        ultimas vuelven por el camino de revision: ninguna se pierde.
+        """
+
+        if not frames:
+            return 0, []
+        total = len(frames)
+        registradas = 0
+        a_revision: list[ExtractedFrame] = []
+        # Por tandas: la funcion del servidor acepta 200 como mucho por
+        # llamada, y un video normal da cientos de fotos aptas (847 en uno
+        # real). Se sube una tanda y se registra antes de seguir, para que un
+        # corte no deje cientos de archivos subidos sin fila. Cada tanda es todo
+        # o nada en el servidor: si una falla, solo esas van a revision. Sus
+        # archivos quedan en `available/` sin fila, huerfanos que la limpieza
+        # de huerfanos recoge.
+        for inicio in range(0, total, self._TANDA_RESERVA):
+            bloque = frames[inicio : inicio + self._TANDA_RESERVA]
+            subidas: list[dict] = []
+            subida_cortada = False
+            for index, frame in enumerate(bloque, start=inicio + 1):
+                photo_id = str(uuid4())
+                ruta = f"available/{photo_id}.jpg"
+                try:
+                    self._retry_supabase_write(
+                        lambda current_path=ruta, current_frame=frame: self._review_service.upload_candidate_binary(
+                            storage_path=current_path,
+                            content=current_frame.path.read_bytes(),
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    # Lo normal aqui es "sin permiso": el SQL que deja subir a la
+                    # reserva no esta aplicado. Las que faltan van a revision.
+                    self._emit(
+                        progress_callback,
+                        "reserve_unavailable",
+                        f"No se pudo subir a la reserva ({exc}); van a revision.",
+                        current=index,
+                        total=total,
+                    )
+                    subida_cortada = True
+                    break
+                subidas.append(
+                    {
+                        "id": photo_id,
+                        "original_name": frame.path.name,
+                        "frame_index": frame.frame_index,
+                        "timestamp_seconds": frame.timestamp_seconds,
+                        "blur_score": frame.blur_score,
+                        "brightness_score": frame.brightness_score,
+                    }
+                )
+                self._emit(
+                    progress_callback,
+                    "uploading",
+                    f"Subiendo foto lista para usar {index} de {total}...",
+                    current=index,
+                    total=total,
+                )
+            if subidas:
+                try:
+                    entraron = int(self._review_service.registrar_fotos_de_video(batch_id, subidas))
+                except Exception as exc:  # noqa: BLE001
+                    self._emit(
+                        progress_callback,
+                        "reserve_unavailable",
+                        f"La reserva no acepto {len(subidas)} fotos ({exc}); van a revision.",
+                        current=inicio,
+                        total=total,
+                    )
+                    entraron = 0
+                if entraron == len(subidas):
+                    registradas += entraron
+                else:
+                    a_revision.extend(bloque[: len(subidas)])
+            if subida_cortada:
+                a_revision.extend(frames[inicio + len(subidas) :])
+                break
+        return registradas, a_revision
 
     def _upload_single_frame(self, frame: ExtractedFrame, *, batch_id: str, user_id: str) -> dict:
         candidate_id = frame.path.stem
@@ -437,6 +609,15 @@ class VideoContributionService:
                 "statuscode\": 429",
                 "timeout",
                 "temporarily unavailable",
+                # Cortes de red de un instante. 10035 es el que tumbo un video
+                # entero en la foto 81 de 847 (2026-11-21).
+                "10035",
+                "10053",
+                "10054",
+                "connection reset",
+                "connection aborted",
+                "server disconnected",
+                "remoteprotocolerror",
             )
         )
 
@@ -458,3 +639,19 @@ class VideoContributionService:
                     total=total,
                 )
             )
+
+
+def mensaje_de_video_procesado(resultado: VideoContributionResult) -> str:
+    """Lo que ve el agente al terminar: cuantas quedaron listas y cuantas en revision."""
+
+    total = int(resultado.candidates_uploaded or 0)
+    if total <= 0:
+        return "Video enviado a Drive. Admin notificado por Telegram."
+    listas = int(getattr(resultado, "a_la_reserva", 0) or 0)
+    en_revision = int(getattr(resultado, "a_revision", 0) or 0)
+    if listas and en_revision:
+        return f"Video procesado. {listas} fotos listas para usar y {en_revision} en revision."
+    if listas:
+        return f"Video procesado. {listas} fotos listas para usar."
+    return f"Video procesado. {total} fotos en revision."
+

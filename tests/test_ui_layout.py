@@ -21,6 +21,7 @@ Las pruebas de geometría necesitan un servidor X; se omiten si no lo hay.
 from __future__ import annotations
 
 import os
+import sys
 
 import pytest
 
@@ -28,7 +29,8 @@ from ui.main_app.process_slot_panel import ProcessSlotPanel
 from ui.main_app.window import MainAppWindow
 
 needs_display = pytest.mark.skipif(
-    not os.environ.get("DISPLAY"), reason="requiere un servidor X para medir geometría"
+    sys.platform != "win32" and not os.environ.get("DISPLAY"),
+    reason="requiere un servidor X para medir geometría",
 )
 
 # Anchos de prueba derivados del punto de corte real del panel, no escritos a
@@ -79,23 +81,39 @@ def test_header_summary_nunca_queda_vacio() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture()
-def tk_root():
+@pytest.fixture(scope="module")
+def raiz_de_tk():
+    """Una sola raiz para el archivo: crear varias falla a veces en Windows."""
+
     import customtkinter as ctk
 
     from ui.theme import setup_theme
 
     setup_theme("dark")
-    root = ctk.CTk()
-    root.geometry("900x700")
+    try:
+        root = ctk.CTk()
+    except Exception as exc:  # noqa: BLE001 - sin pantalla no se puede abrir
+        pytest.skip(f"sin Tk: {exc}")
     root.grid_columnconfigure(0, weight=1)
     root.grid_rowconfigure(0, weight=1)
     yield root
-    try:
-        ctk.set_widget_scaling(1.0)
-        root.destroy()
-    except Exception:  # noqa: BLE001
-        pass
+    root.destroy()
+
+
+@pytest.fixture()
+def tk_root(raiz_de_tk):
+    import customtkinter as ctk
+
+    raiz_de_tk.geometry("900x700")
+    yield raiz_de_tk
+    ctk.set_widget_scaling(1.0)
+    for hijo in raiz_de_tk.winfo_children():
+        hijo.destroy()
+    # CustomTkinter no da de baja los menus de lo destruido: el siguiente cambio
+    # de escala los llamaria y fallaria.
+    registrados = ctk.ScalingTracker.window_widgets_dict.get(raiz_de_tk, [])
+    registrados[:] = [f for f in registrados if getattr(f, "__self__", None) is raiz_de_tk]
+    raiz_de_tk.update()
 
 
 def _build_panel(root, **grid):

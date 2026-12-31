@@ -90,3 +90,9 @@ build/
 
 # Local audit/build snapshots
 *.tgz
+
+# Sonido de exito personalizado: puede tener derechos de terceros y el repo es
+# publico. Los instaladores internos lo incluyen si existe.
+assets/sounds/exitosocha.wav
+# Capturas de trabajo: pueden llevar telefonos reales.
+Claude outputs/

@@ -45,11 +45,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#DistAppDir}\AutoHeLlegado.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistAppDir}\AutoHeLlegadoUploader.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistAppDir}\AutoHeLlegadoDebugInspector.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#DistAppDir}\AutoHeLlegadoUpdateHelper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistAppDir}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#DistAppDir}\updater\*"; DestDir: "{app}\updater"; Excludes: "updater_config.json"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#DistAppDir}\updater\updater_config.json"; DestDir: "{app}\updater"; Flags: ignoreversion
-Source: "{#DistAppDir}\browser_extension\*"; DestDir: "{app}\browser_extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#DistAppDir}\config\*"; DestDir: "{app}\config"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#DistAppDir}\.env"; DestDir: "{app}"; DestName: ".env"; Flags: ignoreversion uninsneveruninstall
 Source: "{#DistAppDir}\.env.example"; DestDir: "{app}"; Flags: ignoreversion

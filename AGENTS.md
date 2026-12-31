@@ -112,17 +112,15 @@ Priorities specific to this project:
 
 ## vibesec usage
 
-Run before a release, and after any change that touches credentials,
-uploads, or the browser extension.
+Run before a release, and after any change that touches credentials
+or uploads.
 
 Checks that matter most here:
 - no secrets in code, logs, `.env.example`, or packaged builds
-  (`build/`, `dist/`, `releases/`, `browser_extension.crx`)
+  (`build/`, `dist/`, `releases/`)
 - the Supabase `service_role` key never reaches client-side code
 - Row Level Security enabled, with policies that are not `true`
 - storage buckets private unless they must be public
-- browser extension manifest permissions scoped to the needed domains,
-  not `<all_urls>`
 - no unvalidated input reaching SQL, `subprocess(shell=True)`, file
   paths, or `page.evaluate`
 - debug/inspector entry points (`app_debug_inspector.py`, `debug_tools/`)
@@ -212,22 +210,51 @@ python -m pytest tests -q
 - La suite se ejecuta con el entorno del repositorio: `.venv\Scripts\python.exe -m pytest tests -q`.
   Fuera de Windows hace falta un Python **con tkinter**: `customtkinter` se importa en
   tiempo de import y sin `tkinter` la recolección de tests falla entera.
-- `cancel_event` (`services/process_run_context.py:148`) se consulta en ~18 puntos de
-  `automation/` pero **nadie lo activa nunca**, y no hay botón de cancelar en la UI. Una
-  corrida solo termina completándose o lanzando.
-- `normalize_relpath` existe dos veces, con semánticas distintas:
-  `updater/apply_update_helper.py` (endurecido: rechaza `..`, unidades, UNC y rutas
-  absolutas, y conserva la barra final que necesitan los patrones tipo `config/`) y
-  `updater/github_sync_updater.py` (solo `lstrip("./")`, que además se come el punto
-  inicial de los dotfiles — por eso `resolve_inside` **no** pasa por él). La comparación
-  contra rutas protegidas es *case-insensitive* en ambos: Windows y macOS tratan `.ENV`
-  y `.env` como el mismo archivo.
-- `_is_storage_missing_error` (`services/process_photo_service.py`, `photo_cleanup_service.py`)
-  casa con los tokens sueltos `"not found"` / `"does not exist"`. Supabase Storage devuelve
-  esos mismos textos para *Bucket not found* y para denegaciones de RLS: un bucket mal
-  configurado se interpreta como "la foto ya no existe".
+- `cancel_event` lo activan el botón Detener (`request_cancel`) y el cierre de la app
+  (`begin_shutdown`). Los sitios relanzan la excepción y `process_service` registra
+  `cancelled`; si el clic final ya salió, el resultado es `unconfirmed`, nunca `failed`.
+- Al borrar en Storage **sin permiso** (RLS), Supabase responde 200 con `[]`, sin error.
+  `remove_file`/`remove_files` devuelven las rutas confirmadas: solo eso cuenta como
+  borrado. Los textos de "no existe" se interpretan en `core/storage_errors.py`.
+- Un `upsert` parcial sobre `photo_candidates` falla con 23502 (columnas NOT NULL): para
+  cambiar el estado se usa UPDATE.
+- `tests/conftest.py` manda `local_data` a una carpeta temporal: la suite no lee el `.env`
+  real ni pisa resultados del operador. No quitarlo.
+- `tests/test_pre_selfie_browser.py` mide tiempos con un navegador real: falla con la CPU
+  cargada. Repetirla con el equipo libre antes de buscar un error.
+- **Fluidez de la interfaz (`ui/repintado.py`, 2026-12-30).** Cada widget de Tk es una
+  ventana nativa y moverlas a la vista es lo que congela la app en Windows. Lo que
+  coloque o repinte muchos widgets va dentro de `sin_repintar(...)`, y las ventanas
+  secundarias heredan de `VentanaEmergente`. No volver a ajustar los paneles en cada
+  `<Configure>`: se hace una vez, 90 ms despues de soltar.
+- **Avisos de Paripe al entrar (2026-12-30).** Salen en cadena y se tragan el click de la
+  accion. Se cierran antes de pulsar y, si a los 4 s no se abrio nada, el click se repite
+  (solo sin dialogos abiertos, nunca forzado). El panel nuevo trae "Auto He llegado", que
+  NO es "Marcar He llegado": esta prohibido en `_get_supported_action_specs`.
+  Compinche y Ready4Drive hacen lo mismo, y ademas cierran avisos DENTRO del iframe del
+  flujo (`_recuadros_del_flujo`), salvo los que hablan de un error: esos hay que leerlos.
 - `ADMIN_ACCESS_PASSWORD` ya no tiene valor por defecto. Sin esa variable en `.env`, el
   panel Admin queda bloqueado a propósito (fail-closed).
+- **OpenCV 5 deja sin detector de caras.** `requirements.txt` fija `<5.0`, pero un Python
+  con `opencv-python` 5.x instalado (aunque también tenga el `-headless` 4.x: los dos
+  comparten la carpeta `cv2` y gana el 5) no detecta ninguna cara, y TODAS las fotos de
+  un video van a revisión. Pasó en 2026-11-21 abriendo la app con el Python del sistema,
+  no con `.venv`. La subida ahora lo avisa ("No se pudo usar el detector de caras");
+  arreglo: desinstalar todos los `opencv-*` y reinstalar `opencv-contrib-python>=4.10,<5.0`.
+- **Un solo OpenCV: `opencv-contrib-python`** (desde 2026-11-21). Lo exige `mediapipe`; si
+  se deja `-headless` además, hay dos paquetes en la misma carpeta `cv2`. No volver a
+  `-headless` ni instalar `mediapipe` con `--no-deps`.
+- **Mac Intel usa OpenCV `<4.13`** (línea aparte en `requirements.txt`): desde 4.13 ese
+  paquete ya no trae FFmpeg y no puede leer los videos.
+- **Filtro de ojos cerrados (MediaPipe).** Modelo en `assets/models/face_landmarker.task`
+  (lo recogen los tres `.spec`). Umbral `OJOS_CERRADOS = 0.35` sobre el ojo menos cerrado,
+  calibrado con videos reales (cerrados 0.37-0.62, abiertos ≤0.33). El detector Haar de
+  ojos de OpenCV se descartó: con ojos rasgados falla en 8 de cada 10. No hay mediapipe
+  1.x para Mac Intel: ahí el filtro se salta solo (marcador en `requirements.txt`).
+- **Fotos de video directas a la reserva (2026-11-20, `sql/024`).** Las aptas se suben a
+  `available/<uuid>.jpg` y las registra la RPC `registrar_fotos_de_video`, que admite
+  **200 como mucho por llamada** (la app manda tandas de 100). Sin ese SQL, todo cae a
+  revisión como antes. Las dudosas siguen como `photo_candidates` pendientes.
 - Empaquetado y `.env`: `scripts/build_release.py` produce un paquete **sin credenciales
   reales** (copia solo `.env.example`). Los empaquetadores internos —
   `packaging/windows/build_portable_windows.ps1`,
@@ -299,9 +326,27 @@ Reglas que hay que mantener al tocar el ciclo de vida:
   terminar una corrida: cerraría el navegador del otro slot.
 - El vigilante evalúa cada sesión por separado y salta las que no pueda
   determinar. Nunca introduzcas una limpieza "global" dentro de él.
-- Estado de CLASE que sí se comparte entre slots: `get_latest_session()`,
-  `get_latest_extension_debug()` y `_current_run_id`. Hoy solo alimentan paneles
-  de diagnóstico de la extensión y **no cierran nada**, así que no cruzan
-  lifecycle entre slots. Si alguna vez se usan para decidir un cierre, hay que
+- Estado de CLASE que sí se comparte entre slots: `get_latest_session()` y
+  `_current_run_id`. Hoy solo alimentan el export de diagnóstico y **no cierran
+  nada**, así que no cruzan lifecycle entre slots. Si alguna vez se usan para decidir un cierre, hay que
   pasarlos antes a búsqueda por `process_id`/`run_id` (ver el TODO en
   `get_latest_session`).
+
+## Actualizador y extensión: eliminados (2026-11-18)
+
+- El **motor de extensión**, la carpeta `browser_extension/` (con su `.pem` y su
+  `.crx`) y el **actualizador** (`updater/`, `app_update_helper.py`, el botón
+  "Actualizar app") se eliminaron. El único motor es el tradicional;
+  `FlowEngineRouter.resolve` lo devuelve para cualquier modo, así que un
+  `flow_engine: "extension"` guardado en un `config.json` viejo sigue corriendo.
+- Sin actualizador, **cada versión nueva se reparte reinstalando** (Drive privado)
+  y el corte de versiones viejas lo hace `min_app_version` en Supabase.
+- El `.pem` y el `.crx` **siguen en el historial de git** del repo público:
+  borrarlos del árbol no los saca de los commits anteriores.
+- Se dejaron **a propósito** en `BrowserSession` los campos de ciclo de vida que
+  usaban los modos con extensión (`profile_dir`, `cleanup_profile_dir`,
+  `disconnect_only`): hoy nunca se activan, pero quitarlos obliga a tocar
+  `_close_internal` y el vigilante.
+- En los empaquetadores quedan dos restos inofensivos que comparten línea con la
+  exclusión del `.env` en las *update zips* (y por eso no se tocaron): el borrado de
+  `updater/updater_config.json`. También se siguen creando carpetas `updates/` vacías.

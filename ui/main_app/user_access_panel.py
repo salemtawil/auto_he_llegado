@@ -84,6 +84,8 @@ def texto_de_vencimiento(
         return "sin video: no puede usar la app", COLOR_VENCIDO
     if str(video.status).strip().lower() == "rejected":
         return "video rechazado: tiene que subir otro", COLOR_VENCIDO
+    if str(video.status).strip().lower() == "falló la subida":
+        return "falló la subida del video: tiene que subirlo otra vez", COLOR_VENCIDO
 
     dias = policy.days_for_duration(video.video_duration_seconds) if policy is not None else 7
     restante = AccessService.tiempo_restante_del_video(video.created_at, dias, now=now)
@@ -871,6 +873,11 @@ class UserAccessPanel(ctk.CTkFrame):
         ).grid(row=3, column=1, pady=(8, 0), sticky="ew")
         return contenedor
 
+    _acciones_en_curso = 0
+
+    def has_running_job(self) -> bool:
+        return self._acciones_en_curso > 0
+
     def _run_login_id_update(self, user: UserAccessRecord, login_id: str) -> None:
         self.status_label.configure(text="Guardando usuario...", text_color=TEXT_MUTED)
         threading.Thread(
@@ -883,7 +890,7 @@ class UserAccessPanel(ctk.CTkFrame):
             self._service.update_login_id(user.id, login_id)
             self.after(0, self.refresh)
         except Exception as exc:
-            self.after(0, lambda error=exc: self._show_error(error))
+            self.after(0, lambda error=exc: self._show_action_error("login_id", error))
 
     # Both of these are reversible from this same panel, so the dialog must not
     # claim otherwise.
@@ -897,6 +904,11 @@ class UserAccessPanel(ctk.CTkFrame):
             "Rechazar video",
             "Se rechazara el video de {who}; quedara sin acceso hasta que suba otro.",
             "Puedes aprobar el siguiente video que suba, o eximirlo del requisito.",
+        ),
+        "make_admin": (
+            "Hacer administrador",
+            "{who} tendra acceso al panel de admin: usuarios, carga y limpieza de fotos.",
+            "Puedes quitarselo con 'Quitar admin' en esta misma lista.",
         ),
         "revoke_admin": (
             "Quitar administrador",
@@ -927,6 +939,7 @@ class UserAccessPanel(ctk.CTkFrame):
             ):
                 return
             self.status_label.configure(text="Borrando usuario...", text_color=TEXT_MUTED)
+            self._acciones_en_curso += 1
             threading.Thread(
                 target=lambda: self._action_worker(action, user),
                 daemon=True,
@@ -945,6 +958,7 @@ class UserAccessPanel(ctk.CTkFrame):
             ):
                 return
         self.status_label.configure(text="Actualizando usuario...", text_color=TEXT_MUTED)
+        self._acciones_en_curso += 1
         threading.Thread(target=lambda: self._action_worker(action, user), daemon=True).start()
 
     def _action_worker(self, action: str, user: UserAccessRecord) -> None:
@@ -969,9 +983,39 @@ class UserAccessPanel(ctk.CTkFrame):
                 self._service.delete_user(user.id)
             else:
                 self._service.enable_user(user.id)
-            self.after(0, self.refresh)
+            self.after(0, self._finish_action)
         except Exception as exc:
-            self.after(0, lambda error=exc: self._show_error(error))
+            self.after(0, lambda error=exc: self._finish_action(action, error))
+
+    def _finish_action(self, action: str = "", exc: Exception | None = None) -> None:
+        self._acciones_en_curso = max(self._acciones_en_curso - 1, 0)
+        if exc is None:
+            self.refresh()
+        else:
+            self._show_action_error(action, exc)
+
+    _ERRORES_DE_ACCION = {
+        "approve": "No se pudo aprobar al usuario.",
+        "disable": "No se pudo deshabilitar al usuario.",
+        "enable": "No se pudo habilitar al usuario.",
+        "approve_video": "No se pudo aprobar el video.",
+        "reject_video": "No se pudo rechazar el video.",
+        "exempt_video": "No se pudo eximir del video.",
+        "require_video": "No se pudo volver a exigir el video.",
+        "make_admin": "No se pudo hacer administrador al usuario.",
+        "revoke_admin": "No se pudo quitar el rol de administrador.",
+        "delete": "No se pudo borrar al usuario.",
+        "login_id": "No se pudo guardar el nombre de usuario.",
+    }
+
+    def _show_action_error(self, action: str, exc: Exception) -> None:
+        """Dice que accion fallo. La lista se queda como estaba."""
+
+        mensaje = self._ERRORES_DE_ACCION.get(action, "No se pudo actualizar al usuario.")
+        self.status_label.configure(
+            text=f"{mensaje} Revisa tu conexión y vuelve a intentar. ({safe_error_summary(exc, context='accion de usuario')})",
+            text_color=ERROR,
+        )
 
     def _save_video_policy(self) -> None:
         raw_days = self.video_days_entry.get().strip()
@@ -1071,7 +1115,7 @@ class UserAccessPanel(ctk.CTkFrame):
         video = user.weekly_video
         if video is None:
             return "Video requerido: no cargado | fotos extraidas: 0", WARNING
-        color = SUCCESS if video.status == "accepted" else (ERROR if video.status == "rejected" else WARNING)
+        color = SUCCESS if video.status == "accepted" else (ERROR if video.status in ("rejected", "Falló la subida") else WARNING)
         text = (
             f"Video requerido: {video.status} | "
             f"extraidas {video.frames_extracted} | "

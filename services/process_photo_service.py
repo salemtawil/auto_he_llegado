@@ -2,7 +2,10 @@ from __future__ import annotations
 
 
 import contextlib
+import logging
+import time
 from datetime import datetime, timezone
+from typing import Callable
 
 from config.settings import Settings, get_settings
 from core.enums import PhotoStatus
@@ -16,8 +19,13 @@ from storage.photos_repository import PhotosRepository
 from storage.supabase_client import SupabaseClientProvider
 
 
+_LOG = logging.getLogger(__name__)
+
+
 class ProcessPhotoService:
     _MAX_RESERVATION_DOWNLOAD_ATTEMPTS = 500
+    _RELEASE_ATTEMPTS = 3
+    _RELEASE_RETRY_SECONDS = 0.5
     _MISSING_STORAGE_REASON = "missing_storage_on_reservation"
     _MISSING_STORAGE_CLEANED_BY = "process_photo_service"
     _CONSUMED_STORAGE_REASON = "consumed_after_use"
@@ -29,6 +37,7 @@ class ProcessPhotoService:
         temp_file_service: TempFileService | None = None,
         pool_policy_service: PhotoPoolPolicyService | None = None,
         settings: Settings | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._settings = settings or get_settings()
         self._client_provider = client_provider or SupabaseClientProvider(self._settings)
@@ -43,6 +52,7 @@ class ProcessPhotoService:
         )
         self._atomic_claim_support_validated = False
         self._reserved_storage_buckets: dict[str, tuple[str, str]] = {}
+        self._sleep = sleep
 
     def validate_atomic_reservation_support(self) -> None:
         if self._atomic_claim_support_validated:
@@ -147,7 +157,7 @@ class ProcessPhotoService:
                     missing_count += 1
                     self._discard_missing_storage_photo(reserved_photo.id, exc)
                     continue
-                self.release_photo(reserved_photo.id)
+                self._release_after_failure(reserved_photo.id)
                 raise
 
             return ReservedPhoto(
@@ -180,6 +190,23 @@ class ProcessPhotoService:
             photo_id,
             changes,
         )
+
+    def _release_after_failure(self, photo_id: str) -> None:
+        """Libera la reserva con reintentos, sin tapar el error original.
+
+        Un corte de red suele tumbar la descarga y tambien la liberacion: la
+        foto quedaba RESERVED y se propagaba el segundo error.
+        """
+
+        for attempt in range(1, self._RELEASE_ATTEMPTS + 1):
+            try:
+                self.release_photo(photo_id)
+                return
+            except Exception:  # noqa: BLE001
+                if attempt < self._RELEASE_ATTEMPTS:
+                    self._sleep(self._RELEASE_RETRY_SECONDS)
+                else:
+                    _LOG.warning("No se pudo liberar la foto %s", photo_id, exc_info=True)
 
     def release_photo(self, photo_id: str) -> None:
         self._reserved_storage_buckets.pop(photo_id, None)
@@ -248,13 +275,14 @@ class ProcessPhotoService:
             return False
         bucket_name, storage_path = remembered
         try:
-            self._client_provider.remove_file(
+            removed = self._client_provider.remove_file(
                 bucket_name=bucket_name,
                 storage_path=storage_path,
             )
         except Exception:
             return False
-        return True
+        # Sin permiso Storage responde `[]` sin error: solo cuenta lo confirmado.
+        return storage_path in (removed or [])
 
     def delete_local_copy(self, local_path: str) -> None:
         self._temp_file_service.delete_file(local_path)

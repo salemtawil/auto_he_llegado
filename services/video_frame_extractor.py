@@ -24,9 +24,15 @@ semanal del agente:
 from __future__ import annotations
 
 import hashlib
+import os
+import shutil
+import statistics
+import tempfile
 
 from dataclasses import dataclass
 from pathlib import Path
+
+from config.paths import BUNDLE_ROOT
 
 
 @dataclass(frozen=True)
@@ -40,6 +46,10 @@ class ExtractedFrame:
     # se vio ninguna.
     face_score: float = 0.0
     has_face: bool = False
+    # Cuanto parpadea (0 abiertos, 1 cerrados), el MENOS cerrado de los dos
+    # ojos: un guino no cuenta. None si no se pudo medir (sin MediaPipe, sin
+    # modelo o sin cara que el detector de puntos reconozca).
+    ojos_cerrados: float | None = None
 
 
 @dataclass(frozen=True)
@@ -79,11 +89,35 @@ class VideoFrameExtractor:
     #: pasada. En un video grabado de lejos la segunda lo arregla, y lo unico
     #: que cuesta es tiempo en el video raro, no fotos en todos los demas.
     UMBRAL_DE_BUSQUEDA_RAPIDA = 0.20
+    #: Un fotograma con menos nitidez que esta fraccion de la mediana de SU
+    #: video se considera movido. Ver `_sin_movidas`.
+    FRACCION_MINIMA_DE_NITIDEZ = 0.5
 
     _CASCADAS = ("haarcascade_frontalface_alt2.xml", "haarcascade_profileface.xml")
 
+    #: Modelo de puntos de la cara de MediaPipe (Apache 2.0), de
+    #: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+    MODELO_DE_OJOS = BUNDLE_ROOT / "assets" / "models" / "face_landmarker.task"
+    #: Para medir los ojos sobra con este ancho, y a resolucion completa
+    #: tarda el triple.
+    ANCHO_PARA_OJOS = 720
+
     def __init__(self) -> None:
         self._detectores = None
+        self.version_opencv = ""
+        # None: aun no se intento. False: no hay forma (se salta el filtro).
+        self._detector_de_ojos = None
+
+    @property
+    def detector_de_caras_disponible(self) -> bool:
+        """False si se intento cargar el detector de caras y no hubo forma.
+
+        Sin detector ninguna foto tiene cara, y TODAS acaban en revision. Pasa
+        con OpenCV 5, que dejo de traer los clasificadores: quien sube el
+        video tiene que enterarse, no descubrirlo despues.
+        """
+
+        return self._detectores is None or bool(self._detectores)
 
     def extract(
         self,
@@ -163,6 +197,7 @@ class VideoFrameExtractor:
             )
         finally:
             capture.release()
+            self._cerrar_detector_de_ojos()
 
     # -- paso 1: mirar sin escribir -------------------------------------
 
@@ -269,13 +304,54 @@ class VideoFrameExtractor:
         if utiles:
             candidatas = utiles
 
-        # Cara mas grande primero; a igualdad, la mas nitida.
-        candidatas = sorted(
-            candidatas, key=lambda m: (m.face_score, m.blur_score), reverse=True
-        )[: max(int(max_frames), 1)]
-        # Y se devuelven en orden del video, no de calidad: leerlas asi tiene
-        # sentido para quien las revisa.
-        return sorted(candidatas, key=lambda m: m.frame_index)
+        candidatas = self._sin_movidas(candidatas)
+        return self._repartir(candidatas, max_frames=max_frames)
+
+    def _sin_movidas(self, candidatas: list[_Medicion]) -> list[_Medicion]:
+        """Tira los fotogramas movidos comparandolos con SU video.
+
+        La nitidez (varianza del Laplaciano) no es comparable entre videos:
+        depende de la resolucion y de lo que haya detras. Medido en videos
+        reales: en uno, el fotograma MENOS nitido (57) se ve perfecto; en
+        otro, 57 estaria entre los mejores y los movidos de verdad dan 14.
+        Un umbral fijo o no tira nada o tira videos enteros. Contra la mediana
+        del propio video, el movido queda en ~0,35x y el peor aceptable en
+        ~0,7x.
+        """
+
+        if not candidatas:
+            return candidatas
+        mediana = statistics.median(m.blur_score for m in candidatas)
+        if mediana <= 0:
+            return candidatas
+        umbral = mediana * self.FRACCION_MINIMA_DE_NITIDEZ
+        nitidas = [m for m in candidatas if m.blur_score >= umbral]
+        return nitidas or candidatas
+
+    @staticmethod
+    def _repartir(candidatas: list[_Medicion], *, max_frames: int) -> list[_Medicion]:
+        """Las `max_frames` fotos, repartidas por todo el video.
+
+        Antes se ordenaba por tamano de cara y la nitidez solo desempataba.
+        Como el tamano de cara casi nunca empata, la nitidez no decidia nada,
+        y las elegidas se amontonaban donde el agente se acerco a la camara
+        (en un video de 41 s, cinco segundos seguidos sin ni una foto). Ahora
+        el video se parte en tramos iguales y de cada tramo sale el fotograma
+        mas nitido. Salen en orden del video, que es como tiene sentido
+        revisarlas.
+        """
+
+        ordenadas = sorted(candidatas, key=lambda m: m.frame_index)
+        tope = max(int(max_frames), 1)
+        total = len(ordenadas)
+        if total <= tope:
+            return ordenadas
+        elegidas = []
+        for tramo in range(tope):
+            inicio = tramo * total // tope
+            fin = (tramo + 1) * total // tope
+            elegidas.append(max(ordenadas[inicio:fin], key=lambda m: m.blur_score))
+        return elegidas
 
     # -- paso 3: escribir solo las elegidas ------------------------------
 
@@ -296,7 +372,15 @@ class VideoFrameExtractor:
             if not ok:
                 continue
             path = destination / f"frame_{medicion.frame_index:08d}.jpg"
-            cv2.imwrite(str(path), frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+            # `cv2.imwrite` devuelve False sin error si la ruta tiene tildes
+            # (Windows): se codifica en memoria y escribe Python.
+            ok, encoded = cv2.imencode(
+                ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)]
+            )
+            if not ok:
+                continue
+            path.write_bytes(encoded.tobytes())
+            ojos_cerrados = self._ojos_cerrados(cv2, frame)
             guardadas.append(
                 ExtractedFrame(
                     path=path,
@@ -306,6 +390,7 @@ class VideoFrameExtractor:
                     brightness_score=medicion.brightness_score,
                     face_score=medicion.face_score,
                     has_face=medicion.face_score >= umbral_cara,
+                    ojos_cerrados=ojos_cerrados,
                 )
             )
         if not guardadas:
@@ -366,6 +451,85 @@ class VideoFrameExtractor:
                 return max(float(w) for (_x, _y, w, _h) in caras) / ancho_analisis
         return 0.0
 
+    # -- los ojos --------------------------------------------------------
+
+    @property
+    def detector_de_ojos_disponible(self) -> bool:
+        """False si se intento cargar MediaPipe o su modelo y no hubo forma."""
+
+        return self._detector_de_ojos is not False
+
+    def _cargar_detector_de_ojos(self):
+        """El detector de puntos de MediaPipe, una vez. False si no esta.
+
+        Es opcional: sin el, el filtro de ojos cerrados no corre y todo lo
+        demas sigue igual. Nunca tumba un video.
+        """
+
+        if self._detector_de_ojos is not None:
+            return self._detector_de_ojos
+        self._detector_de_ojos = False
+        try:
+            if not Path(self.MODELO_DE_OJOS).is_file():
+                return False
+            from mediapipe.tasks.python import BaseOptions, vision
+
+            opciones = vision.FaceLandmarkerOptions(
+                # En memoria: MediaPipe no abre rutas con tildes en Windows.
+                base_options=BaseOptions(model_asset_buffer=Path(self.MODELO_DE_OJOS).read_bytes()),
+                output_face_blendshapes=True,
+                num_faces=1,
+            )
+            self._detector_de_ojos = vision.FaceLandmarker.create_from_options(opciones)
+        except Exception:  # noqa: BLE001 - opcional: sin el se trabaja como antes
+            self._detector_de_ojos = False
+        return self._detector_de_ojos
+
+    def _cerrar_detector_de_ojos(self) -> None:
+        """Cierra el detector AHORA, en este hilo. Al acabar cada video.
+
+        No se puede dejar al recolector de basura: el `__del__` de MediaPipe
+        cierra mandando trabajo a un hilo y esperandolo, y si el recolector
+        salta justo dentro de un `ThreadPoolExecutor.submit` -la subida de
+        fotos usa uno- los dos se esperan para siempre. Paso en la suite: la
+        subida de un video se quedo colgada. Cerrado aqui, `__del__` ya no
+        tiene nada que hacer. Cargarlo de nuevo en el proximo video cuesta
+        una fraccion de segundo.
+        """
+
+        detector = self._detector_de_ojos
+        if not detector:
+            return
+        self._detector_de_ojos = None
+        try:
+            detector.close()
+        except Exception:  # noqa: BLE001 - cerrar no debe tumbar el video
+            pass
+
+    def _ojos_cerrados(self, cv2, frame) -> float | None:
+        """Puntuacion de parpadeo del ojo MENOS cerrado. None si no se mide."""
+
+        detector = self._cargar_detector_de_ojos()
+        if not detector:
+            return None
+        try:
+            import mediapipe as mp
+
+            alto, ancho = frame.shape[:2]
+            if ancho > self.ANCHO_PARA_OJOS:
+                escala = self.ANCHO_PARA_OJOS / float(ancho)
+                frame = cv2.resize(frame, (self.ANCHO_PARA_OJOS, max(int(alto * escala), 1)))
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            resultado = detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+            if not resultado.face_blendshapes:
+                return None
+            puntos = {c.category_name: c.score for c in resultado.face_blendshapes[0]}
+            return round(
+                float(min(puntos["eyeBlinkLeft"], puntos["eyeBlinkRight"])), 3
+            )
+        except Exception:  # noqa: BLE001 - una foto que no se mide no tumba el video
+            return None
+
     def _cargar_detectores(self, cv2):
         """Los clasificadores, una vez. Lista vacia si no estan disponibles.
 
@@ -377,11 +541,12 @@ class VideoFrameExtractor:
         if self._detectores is not None:
             return self._detectores
         self._detectores = []
+        self.version_opencv = str(getattr(cv2, "__version__", "") or "")
         try:
             base = cv2.data.haarcascades
             cargados = []
             for nombre in self._CASCADAS:
-                clasificador = cv2.CascadeClassifier(base + nombre)
+                clasificador = _cargar_cascada(cv2, base + nombre)
                 cargados.append(None if clasificador.empty() else clasificador)
             if cargados and cargados[0] is not None:
                 self._detectores = cargados
@@ -412,3 +577,110 @@ class VideoFrameExtractor:
             average = float(gray.mean())
             return "".join("1" if value > average else "0" for row in gray for value in row)
         return hashlib.blake2b(frame.tobytes(), digest_size=16).hexdigest()
+
+
+# -- rutas con tildes --------------------------------------------------------
+
+
+def _cargar_cascada(cv2, ruta: str):
+    """`cv2.CascadeClassifier` que tambien funciona con tildes en la ruta.
+
+    En Windows OpenCV no abre rutas no ASCII (un usuario "José") y devuelve un
+    clasificador vacio. Se carga desde una copia temporal en una ruta ASCII; el
+    XML queda en memoria, asi que la copia se borra enseguida.
+    """
+
+    if ruta.isascii() or not Path(ruta).is_file():
+        return cv2.CascadeClassifier(ruta)
+    bases = (tempfile.gettempdir(), os.environ.get("ProgramData"), os.environ.get("PUBLIC"))
+    for base in bases:
+        if not base or not base.isascii():
+            continue
+        try:
+            with tempfile.TemporaryDirectory(dir=base, prefix="ahl_cascada_") as carpeta:
+                copia = shutil.copyfile(ruta, os.path.join(carpeta, "cascada.xml"))
+                return cv2.CascadeClassifier(str(copia))
+        except OSError:
+            continue
+    return cv2.CascadeClassifier(_nombre_corto(ruta))
+
+
+def _nombre_corto(ruta: str) -> str:
+    """El nombre 8.3 de Windows, que es ASCII. Si no lo hay, la ruta tal cual."""
+
+    try:
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetShortPathNameW(ruta, buffer, len(buffer)):
+            return buffer.value
+    except Exception:  # noqa: BLE001 - fuera de Windows no existe
+        pass
+    return ruta
+
+
+# -- apta o dudosa ---------------------------------------------------------
+#
+# Lo que pasa todos los filtros entra solo a la reserva; lo demas va a
+# revision humana. Ninguna foto se tira aqui: el extractor ya descarto lo
+# que no servia, y lo que queda en duda lo decide una persona.
+
+#: Una cara que ocupa menos que esto del ancho es dudosa: puede ser alguien
+#: de fondo o un video grabado de lejos. En un selfie normal pasa del 60%.
+CARA_CLARA = 0.20
+NITIDEZ_MINIMA = 30.0
+BRILLO_MINIMO = 35.0
+BRILLO_MAXIMO = 230.0
+#: Parpadeo (MediaPipe) a partir del cual los ojos se dan por cerrados.
+#: Medido en videos reales: los ojos cerrados dan 0.37-0.62 y los abiertos
+#: no pasan de 0.33, ni en alguien de ojos rasgados.
+OJOS_CERRADOS = 0.35
+
+
+@dataclass(frozen=True)
+class Clasificacion:
+    aptas: list[ExtractedFrame]
+    dudosas: list[ExtractedFrame]
+    #: Por que cada dudosa no paso, por nombre de archivo. Para el registro.
+    motivos: dict[str, str]
+
+
+def motivo_de_duda(frame: ExtractedFrame, *, nitidez_del_video: float) -> str | None:
+    """None si la foto es apta; si no, el primer filtro que no paso."""
+
+    if not frame.has_face or frame.face_score <= 0:
+        return "sin_cara"
+    if frame.face_score < CARA_CLARA:
+        return "cara_pequena"
+    if frame.ojos_cerrados is not None and frame.ojos_cerrados >= OJOS_CERRADOS:
+        return "ojos_cerrados"
+    if frame.blur_score < NITIDEZ_MINIMA:
+        return "borrosa"
+    if not BRILLO_MINIMO <= frame.brightness_score <= BRILLO_MAXIMO:
+        return "luz"
+    # Movida respecto a SU video: misma regla que `_sin_movidas`. El
+    # extractor ya las quita, salvo cuando quitarlas lo dejaba sin nada.
+    if nitidez_del_video > 0 and frame.blur_score < (
+        nitidez_del_video * VideoFrameExtractor.FRACCION_MINIMA_DE_NITIDEZ
+    ):
+        return "movida"
+    return None
+
+
+def clasificar_fotogramas(frames: list[ExtractedFrame]) -> Clasificacion:
+    """Separa las fotos de un video en aptas (a la reserva) y dudosas (a revision)."""
+
+    if not frames:
+        return Clasificacion(aptas=[], dudosas=[], motivos={})
+    mediana = statistics.median(frame.blur_score for frame in frames)
+    aptas: list[ExtractedFrame] = []
+    dudosas: list[ExtractedFrame] = []
+    motivos: dict[str, str] = {}
+    for frame in frames:
+        motivo = motivo_de_duda(frame, nitidez_del_video=mediana)
+        if motivo is None:
+            aptas.append(frame)
+        else:
+            dudosas.append(frame)
+            motivos[frame.path.name] = motivo
+    return Clasificacion(aptas=aptas, dudosas=dudosas, motivos=motivos)

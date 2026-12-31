@@ -195,7 +195,19 @@ class UploaderService:
         self,
         photo: PhotoCreate,
     ) -> PhotoRecord:
-        return self._photos_repository.create(photo)
+        try:
+            return self._photos_repository.create(photo)
+        except Exception:
+            # El insert puede haber entrado y perderse la respuesta: el
+            # reintento da clave duplicada. Si la fila existe, es exito; tomarlo
+            # como fallo borraba de Storage el archivo bueno.
+            try:
+                existing = self._photos_repository.get_by_id(photo.id or "")
+            except Exception:
+                existing = None
+            if existing is None:
+                raise
+            return existing
 
     def _upload_storage_stage(
         self,

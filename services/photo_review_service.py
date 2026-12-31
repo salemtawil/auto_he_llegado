@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import logging
+import threading
 
+from contextlib import suppress
+from functools import wraps
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -9,7 +12,7 @@ from uuid import uuid4
 
 from config.settings import Settings, get_settings
 from core.enums import PhotoStatus
-from core.models import PhotoCreate
+from core.models import PhotoCreate, PhotoUpdate
 from services.auth_context import AuthSession, require_current_session
 from services.photo_pool_policy_service import PhotoPoolPolicyService
 from storage.photos_repository import PhotosRepository
@@ -70,10 +73,54 @@ class PhotoReviewSnapshot:
     candidates: list[PhotoCandidateRecord]
 
 
+@dataclass(frozen=True)
+class PendingVideoReview:
+    """Un video con fotos pendientes, tal como lo ve quien lo aprueba."""
+
+    batch: PhotoBatchRecord
+    agent_name: str
+    pending_count: int
+    samples: list[PhotoCandidateRecord]
+
+
+def repartir_muestras(filas: list[dict], cuantas: int) -> list[dict]:
+    """`cuantas` filas repartidas a lo largo del video, primera y ultima incluidas.
+
+    Las muestras son lo unico que el administrador mira antes de aprobar un
+    video entero: si salen todas del mismo segundo no dicen nada del resto.
+    """
+
+    ordenadas = sorted(filas, key=lambda fila: int(fila.get("frame_index") or 0))
+    total = len(ordenadas)
+    cuantas = max(int(cuantas), 1)
+    if total <= cuantas:
+        return ordenadas
+    if cuantas == 1:
+        return [ordenadas[total // 2]]
+    posiciones = sorted({round(i * (total - 1) / (cuantas - 1)) for i in range(cuantas)})
+    return [ordenadas[posicion] for posicion in posiciones]
+
+
 _LOGGER = logging.getLogger(__name__)
 
+
+def _de_una_en_una(metodo):
+    """Un doble clic lanzaba dos aprobaciones a la vez y la foto quedaba
+    duplicada en la reserva. La segunda espera y ve que ya no esta pendiente."""
+
+    @wraps(metodo)
+    def envuelto(self, *args, **kwargs):
+        with self._approval_lock:
+            return metodo(self, *args, **kwargs)
+
+    return envuelto
+
+
 class PhotoReviewService:
-    _BULK_ACTION_CHUNK_SIZE = 100
+    _APPROVE_CHUNK_SIZE = 25
+    _IN_FILTER_CHUNK_SIZE = 40
+    # De CLASE: el panel puede usar mas de una instancia del servicio.
+    _approval_lock = threading.Lock()
 
     def __init__(
         self,
@@ -143,17 +190,19 @@ class PhotoReviewService:
         return self._batch_from_row(self._single(rows, "No se creo el lote de fotos."))
 
     def mark_batch_failed(self, batch_id: str, message: str) -> None:
-        self._client_provider.execute(
-            self._client_provider.client.table(self._batches_table)
-            .update(
-                {
-                    "status": "rejected",
-                    "error_message": message[:1000],
-                    "updated_at": self._utcnow(),
-                }
-            )
-            .eq("id", batch_id)
-        )
+        """La subida fallo por un motivo tecnico (no es un rechazo del admin).
+
+        'failed' no le quita al agente un acceso vigente. Si el CHECK todavia
+        no lo admite (sql/025 sin aplicar) se guarda 'rejected', como antes.
+        """
+
+        cambios = {"status": "failed", "error_message": message[:1000]}
+        try:
+            self._set_batch_status(batch_id, cambios)
+        except Exception as exc:
+            if "23514" not in str(exc):
+                raise
+            self._set_batch_status(batch_id, {**cambios, "status": "rejected"})
 
     def create_candidate(
         self,
@@ -205,6 +254,31 @@ class PhotoReviewService:
             self._client_provider.client.table(self._candidates_table).insert(payload)
         )
         return [self._candidate_from_row(row) for row in rows]
+
+    def registrar_fotos_de_video(self, batch_id: str, fotos: list[dict]) -> int:
+        """Da de alta en la reserva fotos de video ya subidas a `available/`.
+
+        Lo hace la funcion `registrar_fotos_de_video` del servidor
+        (sql/024_fotos_de_video_directas.sql): un agente no puede escribir en
+        `photos`, asi que la funcion comprueba que el lote es suyo y que cada
+        archivo lo subio el, y solo entonces lo registra. Todo o nada.
+        Devuelve cuantas registro.
+        """
+
+        if not fotos:
+            return 0
+        respuesta = self._client_provider.execute_response(
+            self._client_provider.client.rpc(
+                "registrar_fotos_de_video",
+                {"p_batch_id": batch_id, "p_fotos": fotos},
+            )
+        )
+        datos = getattr(respuesta, "data", 0)
+        if isinstance(datos, list):
+            datos = datos[0] if datos else 0
+        if isinstance(datos, dict):
+            datos = next(iter(datos.values()), 0)
+        return int(datos or 0)
 
     def upload_candidate_binary(self, *, storage_path: str, content: bytes) -> None:
         self._client_provider.upload_binary(
@@ -323,6 +397,7 @@ class PhotoReviewService:
             offset += page_size
         return candidates
 
+    @_de_una_en_una
     def approve_candidate(
         self,
         candidate_id: str,
@@ -333,6 +408,7 @@ class PhotoReviewService:
         candidate = self.get_candidate(candidate_id)
         if candidate.status == "approved":
             return candidate
+        self._require_pending(candidate)
         # Un solo RPC para toda la operacion. Ademas de ahorrar dos viajes,
         # evita descargar de un bucket y subir a otro si el pool activo cambia
         # entre llamada y llamada.
@@ -341,6 +417,9 @@ class PhotoReviewService:
             bucket_name=active_bucket,
             storage_path=candidate.storage_path,
         )
+        # Se relee justo antes de copiar: otro administrador pudo adelantarse
+        # mientras se descargaba.
+        self._require_pending(self.get_candidate(candidate_id))
         photo_id = str(uuid4())
         storage_path = f"available/{photo_id}.jpg"
         self._client_provider.upload_binary(
@@ -359,8 +438,8 @@ class PhotoReviewService:
                 source="reviewed_video_frame",
             )
         )
-        updated = self._update_candidate(
-            candidate.id,
+        rows = self._update_pending_candidates(
+            [candidate.id],
             {
                 "status": "approved",
                 "reviewed_by": reviewer.user_id,
@@ -369,10 +448,17 @@ class PhotoReviewService:
                 "rejection_reason": None,
             },
         )
+        if not rows:
+            # Otro equipo la proceso entre la copia y este guardado: la foto
+            # recien creada sobra.
+            self._discard_duplicate_photo(photo_id, storage_path, active_bucket)
+            raise RuntimeError("La foto candidata ya fue revisada; no se creo otra foto.")
+        updated = rows[0]
         self._remove_candidate_storage(candidate)
         self._refresh_batch_counts(candidate.batch_id)
         return updated
 
+    @_de_una_en_una
     def approve_candidates(
         self,
         candidate_ids: list[str],
@@ -387,57 +473,93 @@ class PhotoReviewService:
         if total <= 0:
             return []
 
-        approved_photos: list[PhotoCreate] = []
-        candidate_updates: list[dict] = []
+        updated_candidates: list[PhotoCandidateRecord] = []
         batch_ids: set[str] = set()
-        updated_count = 0
+        processed_count = 0
         reviewed_at = self._utcnow()
         # _active_bucket() hace un RPC a Supabase. Estaba DENTRO del bucle y
         # dos veces por foto: aprobar 180 fotos eran 360 peticiones de mas.
         # Ademas, congelarlo aqui evita que el lote se parta en dos buckets si
         # otro administrador cambia el pool activo a media aprobacion.
         active_bucket = self._active_bucket()
-        for candidate in pending_candidates:
-            photo_id = str(uuid4())
-            available_path = f"available/{photo_id}.jpg"
-            self._client_provider.move_file(
-                bucket_name=active_bucket,
-                from_path=self._normalize_storage_path(candidate.storage_path),
-                to_path=available_path,
-            )
-            approved_photos.append(
-                PhotoCreate(
-                    id=photo_id,
-                    original_filename=candidate.original_name,
-                    storage_path=available_path,
-                    storage_bucket=active_bucket,
-                    status=PhotoStatus.AVAILABLE,
-                    source="reviewed_video_frame",
-                )
-            )
-            candidate_updates.append(
-                {
-                    "id": candidate.id,
-                    "status": "approved",
-                    "reviewed_by": reviewer.user_id,
-                    "reviewed_at": reviewed_at,
-                    "approved_photo_id": photo_id,
-                    "rejection_reason": None,
-                    "updated_at": reviewed_at,
-                }
-            )
-            batch_ids.add(candidate.batch_id)
-            updated_count += 1
-            if callable(progress_callback):
-                progress_callback(updated_count, total)
-
-        for chunk in self._chunks(approved_photos, self._BULK_ACTION_CHUNK_SIZE):
-            self._photos_repository.bulk_create(chunk)
-        updated_candidates: list[PhotoCandidateRecord] = []
-        for chunk in self._chunks(candidate_updates, self._BULK_ACTION_CHUNK_SIZE):
-            updated_candidates.extend(self._bulk_upsert_candidates(chunk))
+        # En tandas pequenas y completas (mover, registrar, marcar): un corte a
+        # medias solo afecta a la tanda en curso.
+        for tanda in self._chunks(pending_candidates, self._APPROVE_CHUNK_SIZE):
+            movidas: list[tuple[PhotoCandidateRecord, PhotoCreate]] = []
+            try:
+                for candidate in tanda:
+                    photo_id = str(uuid4())
+                    available_path = f"available/{photo_id}.jpg"
+                    self._client_provider.move_file(
+                        bucket_name=active_bucket,
+                        from_path=self._normalize_storage_path(candidate.storage_path),
+                        to_path=available_path,
+                    )
+                    movidas.append(
+                        (
+                            candidate,
+                            PhotoCreate(
+                                id=photo_id,
+                                original_filename=candidate.original_name,
+                                storage_path=available_path,
+                                storage_bucket=active_bucket,
+                                status=PhotoStatus.AVAILABLE,
+                                source="reviewed_video_frame",
+                            ),
+                        )
+                    )
+                    batch_ids.add(candidate.batch_id)
+                    processed_count += 1
+                    if callable(progress_callback):
+                        progress_callback(processed_count, total)
+            except Exception:
+                # Las ya movidas se registran antes de propagar: si no, el
+                # archivo queda en `available/` sin fila.
+                self._register_approved(movidas, reviewer, reviewed_at)
+                self._refresh_many_batch_counts(batch_ids)
+                raise
+            updated_candidates.extend(self._register_approved(movidas, reviewer, reviewed_at))
         self._refresh_many_batch_counts(batch_ids)
         return updated_candidates
+
+    def _register_approved(
+        self,
+        movidas: list[tuple[PhotoCandidateRecord, PhotoCreate]],
+        reviewer: AuthSession,
+        reviewed_at: str,
+    ) -> list[PhotoCandidateRecord]:
+        if not movidas:
+            return []
+        try:
+            self._photos_repository.bulk_create([photo for _candidate, photo in movidas])
+        except Exception:
+            # Sin fila, "Limpiar huerfanas" borraria estos archivos: vuelven a
+            # su sitio y las candidatas siguen pendientes.
+            for candidate, photo in movidas:
+                with suppress(Exception):
+                    self._client_provider.move_file(
+                        bucket_name=photo.storage_bucket,
+                        from_path=photo.storage_path,
+                        to_path=self._normalize_storage_path(candidate.storage_path),
+                    )
+            raise
+        updated: list[PhotoCandidateRecord] = []
+        # `approved_photo_id` es distinto en cada una: un UPDATE por id. Un
+        # upsert parcial no sirve (columnas NOT NULL y politica de INSERT).
+        for candidate, photo in movidas:
+            updated.extend(
+                self._update_pending_candidates(
+                    [candidate.id],
+                    {
+                        "status": "approved",
+                        "reviewed_by": reviewer.user_id,
+                        "reviewed_at": reviewed_at,
+                        "approved_photo_id": photo.id,
+                        "rejection_reason": None,
+                    },
+                )
+            )
+        return updated
 
     def reject_candidate(
         self,
@@ -479,52 +601,231 @@ class PhotoReviewService:
         if total <= 0:
             return []
 
-        reviewed_at = self._utcnow()
-        if delete_remote:
+        payload = {
+            "status": "deleted" if delete_remote else "rejected",
+            "reviewed_by": reviewer.user_id,
+            "reviewed_at": self._utcnow(),
+            "rejection_reason": reason.strip() or "rechazada por revision",
+        }
+        # Un RPC, no uno por trozo.
+        delete_bucket = self._active_bucket() if delete_remote else ""
+        updated_candidates: list[PhotoCandidateRecord] = []
+        batch_ids: set[str] = set()
+        processed_count = 0
+        # Borrar y marcar por tandas: un corte no deja cientos de archivos
+        # borrados con sus candidatas aun pendientes. Los ids viajan en la URL.
+        for tanda in self._chunks(pending_candidates, self._IN_FILTER_CHUNK_SIZE):
             storage_paths = [
                 self._normalize_storage_path(candidate.storage_path)
-                for candidate in pending_candidates
+                for candidate in tanda
                 if candidate.storage_path
             ]
-            # Un RPC, no uno por trozo.
-            delete_bucket = self._active_bucket()
-            for chunk in self._chunks(storage_paths, self._BULK_ACTION_CHUNK_SIZE):
-                self._client_provider.remove_files(
+            if delete_remote and storage_paths:
+                removed = self._client_provider.remove_files(
                     bucket_name=delete_bucket,
-                    storage_paths=chunk,
+                    storage_paths=storage_paths,
                 )
-
-        updates = []
-        batch_ids: set[str] = set()
-        for index, candidate in enumerate(pending_candidates, start=1):
-            updates.append(
-                {
-                    "id": candidate.id,
-                    "status": "deleted" if delete_remote else "rejected",
-                    "reviewed_by": reviewer.user_id,
-                    "reviewed_at": reviewed_at,
-                    "rejection_reason": reason.strip() or "rechazada por revision",
-                    "updated_at": reviewed_at,
-                }
+                if removed is not None and len(removed) < len(storage_paths):
+                    _LOGGER.warning(
+                        "Storage no confirmo el borrado de %s archivo(s) rechazados.",
+                        len(storage_paths) - len(removed),
+                    )
+            updated_candidates.extend(
+                self._update_pending_candidates([candidate.id for candidate in tanda], payload)
             )
-            batch_ids.add(candidate.batch_id)
-            if callable(progress_callback):
-                progress_callback(index, total)
-
-        updated_candidates: list[PhotoCandidateRecord] = []
-        for chunk in self._chunks(updates, self._BULK_ACTION_CHUNK_SIZE):
-            updated_candidates.extend(self._bulk_upsert_candidates(chunk))
+            for candidate in tanda:
+                batch_ids.add(candidate.batch_id)
+                processed_count += 1
+                if callable(progress_callback):
+                    progress_callback(processed_count, total)
         self._refresh_many_batch_counts(batch_ids)
         return updated_candidates
+
+    # -- revision por video ---------------------------------------------
+    #
+    # Un video de 10 s da ~280 fotos; con 45 agentes son ~12.700 a la semana.
+    # Aprobarlas una a una no es viable. Lo que el administrador de verdad
+    # comprueba -que la cara es la del agente, que no es un video de una
+    # pantalla- se ve en unas pocas fotos repartidas por el video. Lo movido
+    # ya lo tira el extractor.
+
+    MUESTRAS_POR_VIDEO = 8
+
+    def list_pending_videos(self, *, muestras: int | None = None) -> list[PendingVideoReview]:
+        """Los videos con fotos pendientes, el mas antiguo primero."""
+
+        cuantas = self.MUESTRAS_POR_VIDEO if muestras is None else int(muestras)
+        por_lote: dict[str, list[dict]] = {}
+        for fila in self._pending_candidate_index():
+            batch_id = str(fila.get("batch_id") or "")
+            if batch_id:
+                por_lote.setdefault(batch_id, []).append(fila)
+        if not por_lote:
+            return []
+
+        lotes = self._get_batches_by_ids(list(por_lote))
+        nombres = self._agent_names({lote.user_id for lote in lotes})
+        muestras_por_lote = {
+            batch_id: [str(fila.get("id")) for fila in repartir_muestras(filas, cuantas)]
+            for batch_id, filas in por_lote.items()
+        }
+        todas = self._get_candidates_by_ids(
+            [candidate_id for ids in muestras_por_lote.values() for candidate_id in ids]
+        )
+        por_id = {candidata.id: candidata for candidata in todas}
+
+        videos = [
+            PendingVideoReview(
+                batch=lote,
+                agent_name=nombres.get(lote.user_id) or lote.user_id[:8],
+                pending_count=len(por_lote[lote.id]),
+                samples=[por_id[i] for i in muestras_por_lote[lote.id] if i in por_id],
+            )
+            for lote in lotes
+        ]
+        return sorted(videos, key=lambda video: video.batch.created_at or "")
+
+    def approve_video(
+        self,
+        batch_id: str,
+        *,
+        reviewer: AuthSession | None = None,
+        progress_callback=None,
+    ) -> int:
+        """Aprueba TODAS las fotos pendientes del video y lo da por aceptado."""
+
+        reviewer = reviewer or require_current_session()
+        candidate_ids = self._pending_ids_of_batch(batch_id)
+        aprobadas = self.approve_candidates(
+            candidate_ids, reviewer=reviewer, progress_callback=progress_callback
+        )
+        # Despues de aprobar, no antes: si aprobar falla a medias, el lote
+        # sigue en pending_review y vuelve a salir en la lista.
+        self._set_batch_status(batch_id, {"status": "accepted", "error_message": None})
+        return len(aprobadas)
+
+    def reject_video(
+        self,
+        batch_id: str,
+        *,
+        reason: str = "",
+        reviewer: AuthSession | None = None,
+        progress_callback=None,
+    ) -> int:
+        """Borra las fotos pendientes del video y lo marca rechazado.
+
+        Rechazado es lo mismo que "Rechazar video" en el panel de usuarios: el
+        agente pierde el acceso hasta que suba otro video.
+        """
+
+        reviewer = reviewer or require_current_session()
+        motivo = reason.strip() or "video rechazado en revision"
+        candidate_ids = self._pending_ids_of_batch(batch_id)
+        borradas = self.reject_candidates(
+            candidate_ids,
+            reason=motivo,
+            delete_remote=True,
+            reviewer=reviewer,
+            progress_callback=progress_callback,
+        )
+        self._set_batch_status(batch_id, {"status": "rejected", "error_message": motivo[:1000]})
+        return len(borradas)
+
+    def _pending_candidate_index(self) -> list[dict]:
+        """id, lote y fotograma de TODAS las pendientes, sin nada mas.
+
+        Son miles de filas, por eso solo tres columnas y en paginas.
+        """
+
+        filas: list[dict] = []
+        page_size = 1000
+        offset = 0
+        while True:
+            rows = self._client_provider.execute(
+                self._client_provider.client.table(self._candidates_table)
+                .select("id,batch_id,frame_index")
+                .eq("status", "pending")
+                .order("id")
+                .range(offset, offset + page_size - 1)
+            )
+            filas.extend(rows)
+            if len(rows) < page_size:
+                return filas
+            offset += page_size
+
+    def _pending_ids_of_batch(self, batch_id: str) -> list[str]:
+        ids: list[str] = []
+        page_size = 1000
+        offset = 0
+        while True:
+            rows = self._client_provider.execute(
+                self._client_provider.client.table(self._candidates_table)
+                .select("id")
+                .eq("batch_id", batch_id)
+                .eq("status", "pending")
+                .order("id")
+                .range(offset, offset + page_size - 1)
+            )
+            ids.extend(str(row.get("id")) for row in rows if row.get("id"))
+            if len(rows) < page_size:
+                return ids
+            offset += page_size
+
+    def _get_batches_by_ids(self, batch_ids: list[str]) -> list[PhotoBatchRecord]:
+        lotes: list[PhotoBatchRecord] = []
+        for chunk in self._chunks(batch_ids, self._IN_FILTER_CHUNK_SIZE):
+            rows = self._client_provider.execute(
+                self._client_provider.client.table(self._batches_table)
+                .select("*")
+                .in_("id", chunk)
+            )
+            lotes.extend(self._batch_from_row(row) for row in rows)
+        return lotes
+
+    def _agent_names(self, user_ids: set[str]) -> dict[str, str]:
+        """Nombre visible de cada agente. Sin nombre no se rompe nada."""
+
+        nombres: dict[str, str] = {}
+        ids = sorted(i for i in user_ids if i)
+        try:
+            for chunk in self._chunks(ids, self._IN_FILTER_CHUNK_SIZE):
+                rows = self._client_provider.execute(
+                    self._client_provider.client.table(self._settings.supabase_profiles_table)
+                    .select("id,login_id,display_name")
+                    .in_("id", chunk)
+                )
+                for row in rows:
+                    nombre = str(row.get("display_name") or "").strip() or str(
+                        row.get("login_id") or ""
+                    ).strip()
+                    if nombre:
+                        nombres[str(row.get("id"))] = nombre
+        except Exception:
+            _LOGGER.warning("No se pudieron leer los nombres de los agentes", exc_info=True)
+        return nombres
+
+    def _set_batch_status(self, batch_id: str, changes: dict) -> None:
+        payload = dict(changes)
+        payload["updated_at"] = self._utcnow()
+        self._client_provider.execute(
+            self._client_provider.client.table(self._batches_table)
+            .update(payload)
+            .eq("id", batch_id)
+        )
 
     def _remove_candidate_storage(self, candidate: PhotoCandidateRecord) -> None:
         if not candidate.storage_path:
             return
         try:
-            self._client_provider.remove_file(
+            storage_path = self._normalize_storage_path(candidate.storage_path)
+            removed = self._client_provider.remove_file(
                 bucket_name=self._active_bucket(),
-                storage_path=self._normalize_storage_path(candidate.storage_path),
+                storage_path=storage_path,
             )
+            if removed is not None and storage_path not in removed:
+                _LOGGER.warning(
+                    "Storage no confirmo el borrado del archivo del candidato %s", candidate.id
+                )
         except Exception as exc:  # noqa: BLE001
             # No se propaga a proposito: es limpieza de un archivo que ya no
             # hace falta y no debe tumbar la operacion del operador. Pero antes
@@ -555,11 +856,18 @@ class PhotoReviewService:
                 seen.add(normalized)
         if not normalized_ids:
             return []
-        rows = self._client_provider.execute(
-            self._client_provider.client.table(self._candidates_table)
-            .select("*")
-            .in_("id", normalized_ids)
-        )
+        # Los ids de `in_` viajan en la URL: 300 UUID son ~11.000 caracteres,
+        # y aprobar un video entero son ~300. En tandas, como en el panel de
+        # usuarios.
+        rows: list[dict] = []
+        for chunk in self._chunks(normalized_ids, self._IN_FILTER_CHUNK_SIZE):
+            rows.extend(
+                self._client_provider.execute(
+                    self._client_provider.client.table(self._candidates_table)
+                    .select("*")
+                    .in_("id", chunk)
+                )
+            )
         records_by_id = {str(row.get("id") or ""): self._candidate_from_row(row) for row in rows}
         return [records_by_id[candidate_id] for candidate_id in normalized_ids if candidate_id in records_by_id]
 
@@ -582,7 +890,11 @@ class PhotoReviewService:
         height, width = image.shape[:2]
         scale = min(max_size / max(width, 1), max_size / max(height, 1), 1.0)
         resized = cv2.resize(image, (max(int(width * scale), 1), max(int(height * scale), 1)))
-        cv2.imwrite(str(thumbnail_path), resized)
+        # `cv2.imwrite` falla sin error si la ruta tiene tildes (Windows).
+        ok, encoded = cv2.imencode(".png", resized)
+        if not ok:
+            raise ValueError("No se pudo crear la miniatura.")
+        thumbnail_path.write_bytes(encoded.tobytes())
         return thumbnail_path
 
     @staticmethod
@@ -619,7 +931,7 @@ class PhotoReviewService:
         rejected = sum(1 for item in candidates if item.get("status") in {"rejected", "deleted"})
         pending = sum(1 for item in candidates if item.get("status") == "pending")
         current_status = self._get_batch_status(batch_id)
-        if current_status in {"accepted", "rejected"}:
+        if current_status in {"accepted", "rejected", "failed"}:
             status = current_status
         elif pending > 0:
             status = "pending_review"
@@ -643,13 +955,33 @@ class PhotoReviewService:
             if batch_id:
                 self._refresh_batch_counts(batch_id)
 
-    def _bulk_upsert_candidates(self, payload: list[dict]) -> list[PhotoCandidateRecord]:
-        if not payload:
-            return []
-        rows = self._client_provider.execute(
-            self._client_provider.client.table(self._candidates_table).upsert(payload)
+    def _update_pending_candidates(
+        self, candidate_ids: list[str], payload: dict
+    ) -> list[PhotoCandidateRecord]:
+        """UPDATE solo de las que siguen pendientes; devuelve las que cambio."""
+
+        query = self._client_provider.client.table(self._candidates_table).update(
+            {**payload, "updated_at": self._utcnow()}
         )
+        if len(candidate_ids) == 1:
+            query = query.eq("id", candidate_ids[0])
+        else:
+            query = query.in_("id", candidate_ids)
+        rows = self._client_provider.execute(query.eq("status", "pending"))
         return [self._candidate_from_row(row) for row in rows]
+
+    @staticmethod
+    def _require_pending(candidate: PhotoCandidateRecord) -> None:
+        if candidate.status != "pending":
+            raise RuntimeError(
+                f"La foto candidata ya no esta pendiente (estado: {candidate.status})."
+            )
+
+    def _discard_duplicate_photo(self, photo_id: str, storage_path: str, bucket: str) -> None:
+        with suppress(Exception):
+            self._photos_repository.update(photo_id, PhotoUpdate(status=PhotoStatus.DISCARDED))
+        with suppress(Exception):
+            self._client_provider.remove_file(bucket_name=bucket, storage_path=storage_path)
 
     @staticmethod
     def _chunks(items: list, size: int):

@@ -15,13 +15,14 @@ from __future__ import annotations
 # momento". El pool se alimenta mientras tanto con el cargador masivo de JPG
 # (AutoHeLlegadoUploader.exe y la pestaña "Carga"), que sigue activo.
 #
-# Para volver a habilitarla: poner esto en True. No hace falta tocar nada mas.
+# Reactivada el 2026-11-20: desde ahora las fotos de un video que pasan todos
+# los filtros entran solas a la reserva (sql/024_fotos_de_video_directas.sql) y
+# a esta pestaña solo llegan las dudosas -sin cara, cara pequeña, borrosas,
+# mala luz o movidas-, para que una persona decida.
 #
-# Lo que NO afecta: la carga de fotos, la subida de video (los videos se siguen
-# procesando y sus fotogramas se acumulan como candidatos a la espera de que
-# alguien los revise), la limpieza de fotos, ni el consumo del pool por las
-# corridas.
-PHOTO_REVIEW_ENABLED = False
+# Para apagarla otra vez: poner esto en False. Lo que NO afecta: la carga de
+# fotos, la subida de video, la limpieza de fotos, ni el consumo del pool.
+PHOTO_REVIEW_ENABLED = True
 
 PHOTO_REVIEW_DISABLED_TITLE = "Revisión de fotos deshabilitada"
 PHOTO_REVIEW_DISABLED_MESSAGE = (

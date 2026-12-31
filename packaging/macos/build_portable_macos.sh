@@ -121,24 +121,6 @@ copy_tree() {
     "$source_dir/" "$target_dir/"
 }
 
-write_macos_updater_config() {
-  local source_path="$1"
-  local target_path="$2"
-  "$PYTHON" - "$source_path" "$target_path" <<'PY'
-from __future__ import annotations
-
-import json
-import sys
-from pathlib import Path
-
-source = Path(sys.argv[1])
-target = Path(sys.argv[2])
-payload = json.loads(source.read_text(encoding="utf-8-sig"))
-payload["app_entrypoints"] = ["AutoHeLlegado.app"]
-target.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
-PY
-}
-
 cd "$PROJECT_ROOT"
 
 PYTHON="$(find_base_python)"
@@ -172,9 +154,6 @@ fi
 
 run_step "Compilando archivos Python clave" "$PYTHON" -m py_compile \
   app_main.py \
-  updater/github_sync_updater.py \
-  updater/apply_update_helper.py \
-  updater/release_update_client.py \
   ui/main_app/window.py \
   automation/browser_manager.py
 
@@ -200,9 +179,7 @@ assert_path_exists "$APP_OUTPUT" "No se genero $APP_OUTPUT."
 run_step "Armando carpeta portable" mkdir -p "$PORTABLE_ROOT"
 cp -R "$APP_OUTPUT" "$PORTABLE_ROOT/AutoHeLlegado.app"
 
-copy_tree "$PROJECT_ROOT/browser_extension" "$PORTABLE_ROOT/browser_extension"
 copy_tree "$PROJECT_ROOT/sql" "$PORTABLE_ROOT/sql"
-copy_tree "$PROJECT_ROOT/updater" "$PORTABLE_ROOT/updater"
 
 if [ -f "$PROJECT_ROOT/.env.example" ]; then
   cp "$PROJECT_ROOT/.env.example" "$PORTABLE_ROOT/.env.example"
@@ -221,17 +198,6 @@ mkdir -p \
   "$PORTABLE_ROOT/local_data/failed_uploads" \
   "$PORTABLE_ROOT/local_data/temp_photos"
 
-write_macos_updater_config \
-  "$PROJECT_ROOT/updater/updater_config.example.json" \
-  "$PORTABLE_ROOT/updater/updater_config.example.json"
-
-if [ -f "$PROJECT_ROOT/updater/updater_config.json" ]; then
-  write_macos_updater_config \
-    "$PROJECT_ROOT/updater/updater_config.json" \
-    "$PORTABLE_ROOT/updater/updater_config.json"
-fi
-
-chmod +x "$PORTABLE_ROOT/updater/launchers/ActualizarApp.command" || true
 xattr -cr "$PORTABLE_ROOT" 2>/dev/null || true
 
 if [ "${SKIP_CODESIGN:-0}" != "1" ] && command -v codesign >/dev/null 2>&1; then
@@ -239,11 +205,6 @@ if [ "${SKIP_CODESIGN:-0}" != "1" ] && command -v codesign >/dev/null 2>&1; then
 fi
 
 run_step "Validando contenido portable" test -d "$PORTABLE_ROOT/AutoHeLlegado.app"
-assert_path_exists "$PORTABLE_ROOT/browser_extension/manifest.json" "Falta browser_extension/manifest.json."
-assert_path_exists "$PORTABLE_ROOT/updater/github_sync_updater.py" "Falta updater/github_sync_updater.py."
-assert_path_exists "$PORTABLE_ROOT/updater/apply_update_helper.py" "Falta updater/apply_update_helper.py."
-assert_path_exists "$PORTABLE_ROOT/updater/release_update_client.py" "Falta updater/release_update_client.py."
-assert_path_exists "$PORTABLE_ROOT/updater/launchers/ActualizarApp.command" "Falta ActualizarApp.command."
 
 echo
 echo "==> Generando zip final"

@@ -61,6 +61,7 @@ class StubClientProvider:
 
     def remove_file(self, *, bucket_name, storage_path):
         self.remove_calls.append((bucket_name, storage_path))
+        return [storage_path]
 
     def reset_client(self) -> None:
         self.reset_calls += 1
@@ -109,8 +110,6 @@ def build_settings(
         video_frame_interval_seconds=0.0,
         video_max_candidate_frames=300,
         video_jpeg_quality=88,
-        use_chrome_profile_extension=False,
-        chrome_profile_dir=None,
         chrome_executable_path=None,
         supabase_legacy_storage_buckets=legacy_storage_buckets,
     )
@@ -237,6 +236,7 @@ class SequencedClientProvider:
 
     def remove_file(self, *, bucket_name, storage_path):
         self.remove_calls.append((bucket_name, storage_path))
+        return [storage_path]
 
 
 def test_reserve_photo_discards_missing_storage_and_tries_next_photo(tmp_path) -> None:
@@ -323,6 +323,7 @@ class BucketFallbackClientProvider:
 
     def remove_file(self, *, bucket_name, storage_path):
         self.remove_calls.append((bucket_name, storage_path))
+        return [storage_path]
 
 
 class PreferredBucketClientProvider:
@@ -336,6 +337,7 @@ class PreferredBucketClientProvider:
 
     def remove_file(self, *, bucket_name, storage_path):
         self.remove_calls.append((bucket_name, storage_path))
+        return [storage_path]
 
 
 def test_reserve_photo_downloads_from_legacy_bucket_when_current_bucket_misses(tmp_path) -> None:

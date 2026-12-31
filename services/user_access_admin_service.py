@@ -300,9 +300,15 @@ class UserAccessAdminService:
             .eq("user_id", user_id)
             .gte("created_at", cutoff)
             .order("created_at", desc=True)
-            .limit(1)
+            .limit(AccessService.BATCHES_TO_INSPECT)
         )
-        return self._weekly_video_from_row(rows[0]) if rows else None
+        return self._weekly_video_from_row(self._row_to_show(rows)) if rows else None
+
+    @staticmethod
+    def _row_to_show(rows: list[dict]) -> dict:
+        """El mismo lote que decide el acceso; si ninguno cuenta, el mas nuevo."""
+
+        return AccessService.batch_that_counts(rows) or rows[0]
 
     # Los identificadores de `in_` viajan en la query string. Con cien
     # usuarios son varios miles de caracteres en una sola URL, y una URL
@@ -340,7 +346,7 @@ class UserAccessAdminService:
                 .in_("user_id", user_ids)
                 .gte("created_at", cutoff_iso)
                 .order("created_at", desc=True)
-                .limit(max(len(user_ids) * 3, 1))
+                .limit(max(len(user_ids) * AccessService.BATCHES_TO_INSPECT, 1))
             )
             rows = self._client_provider.execute(query)
         except Exception:
@@ -349,13 +355,15 @@ class UserAccessAdminService:
                 for user_id in user_ids
                 if (weekly_video := self._latest_weekly_video(user_id, cutoff_iso=cutoff_iso)) is not None
             }
-        latest_by_user: dict[str, WeeklyVideoRecord] = {}
+        rows_by_user: dict[str, list[dict]] = {}
         for row in rows:
             user_id = str(row.get("user_id") or "")
-            if not user_id or user_id in latest_by_user:
-                continue
-            latest_by_user[user_id] = self._weekly_video_from_row(row)
-        return latest_by_user
+            if user_id:
+                rows_by_user.setdefault(user_id, []).append(row)
+        return {
+            user_id: self._weekly_video_from_row(self._row_to_show(user_rows))
+            for user_id, user_rows in rows_by_user.items()
+        }
 
     def _current_policy_cutoff_iso(self) -> str:
         policy = self._access_service.get_video_requirement_policy()
@@ -391,7 +399,11 @@ class UserAccessAdminService:
             candidates_uploaded=int(row.get("candidates_uploaded") or 0),
             approved_count=int(row.get("approved_count") or 0),
             rejected_count=int(row.get("rejected_count") or 0),
-            status=str(row.get("status") or ""),
+            status=(
+                "Falló la subida"
+                if str(row.get("status") or "") == "failed"
+                else str(row.get("status") or "")
+            ),
             error_message=row.get("error_message"),
             created_at=str(row.get("created_at") or "") or None,
             video_duration_seconds=_a_segundos(row.get("video_duration_seconds")),

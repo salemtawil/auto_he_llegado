@@ -20,12 +20,11 @@ from datetime import datetime
 from pathlib import Path
 import re
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 import unicodedata
 
 from automation.base_site import BaseSite, ProgressCallback
 from automation.browser_manager import BrowserManager
-from automation.engines.extension import ExtensionFlowEngine, ExtensionPhaseDecider
 from automation.flow_context import ActiveFlowContext, resolve_live_flow_context, should_ignore_frame
 from core.models import LocalConfig, ProcessExecutionRequest, ReservedPhoto, SiteExecutionResult
 from services.process_photo_service import ProcessPhotoService
@@ -36,6 +35,8 @@ if TYPE_CHECKING:
 
 
 _WHITESPACE_RE = re.compile(r"\s+")
+# Query y fragmento de una URL: ahi viaja el token de sesion del iframe.
+_URL_CON_PARAMETROS_RE = re.compile(r"""((?:https?|wss?)://[^\s?#"'()<>]*)[?#][^\s"'()<>]*""")
 
 
 @dataclass(frozen=True)
@@ -236,6 +237,10 @@ class SitioDeBloques(BaseSite):
     _BLOCK_WAIT_POLL_MS = 150
     _SHORT_WAIT_MS = 1_500
     _POLL_MS = 150
+    # Cuanto puede seguir el formulario de login listo, sin exito ni error,
+    # antes de decir que el boton no hizo nada.
+    _LOGIN_NO_RESPONSE_MS = 20_000
+    _PHOTO_INPUT_WAIT_MS = 30_000
     _ACTION_SPECS: tuple[EspecificacionDeAccion, ...] = (
         EspecificacionDeAccion("He llegado Instantaneas", ("He llegado Instantaneas", "He llegado Instantáneas"), ("he llegado instantaneas", "i arrived snapshots", "i arrived instant snapshots", "cheguei instantaneas"), (("he", "arrived", "cheguei"), ("llegado", "arrived", "cheguei"), ("instantaneas", "snapshots")), ("selfie", "ruta", "route", "rota")),
         EspecificacionDeAccion("He llegado", ("He llegado", "I arrived", "Cheguei"), ("he llegado", "i arrived", "cheguei"), (("he llegado", "i arrived", "cheguei"),), ("instantaneas", "snapshots", "selfie", "ruta", "route", "rota")),
@@ -264,6 +269,7 @@ class SitioDeBloques(BaseSite):
         self._final_submit_already_clicked = False
         self._final_submit_fast_clicked_at = None
         self._latest_block_snapshot_text = ""
+        self._exitos_previos_en_pagina: set[str] | None = None
 
     def clone_for_run(self) -> "SitioDeBloques":
         """Clona manteniendo la clase real, sea Compinche, Ready4Drive o una v2.
@@ -289,6 +295,7 @@ class SitioDeBloques(BaseSite):
         self._final_submit_already_clicked = False
         self._final_submit_fast_clicked_at = None
         self._latest_block_snapshot_text = ""
+        self._exitos_previos_en_pagina = None
         self._reset_flow_state_detector_debug()
 
     def _record_timeline_event(self, event: str, **payload: object) -> None:
@@ -398,6 +405,34 @@ class SitioDeBloques(BaseSite):
         }
         payload.update(self._build_common_run_stats_payload())
         return payload
+
+    @staticmethod
+    def _sin_token(texto: object) -> str:
+        """Quita query y fragmento de toda URL antes de mostrarla o guardarla."""
+
+        return _URL_CON_PARAMETROS_RE.sub(r"\1", str(texto))
+
+    @staticmethod
+    def _safe_page_url(page) -> str:
+        return SitioDeBloques._sin_token(BaseSite._safe_page_url(page))
+
+    def _resultado_tras_clic_final(self, exc: Exception, **extra: object) -> SiteExecutionResult:
+        """El clic ya salio: ni fallo ni exito, hay que mirar el sitio."""
+
+        if self._is_cancel_requested():
+            motivo = "la corrida se cancelo antes de ver la confirmacion"
+        else:
+            motivo = f"se perdio el seguimiento del resultado ({self._sin_token(exc)})"
+        return SiteExecutionResult(
+            success=False,
+            message=(
+                f"Resultado no confirmado: se presiono 'He llegado' en {self.site_name} y {motivo}. "
+                "El bloque PUEDE haberse tomado: revisalo en el sitio antes de reintentar."
+            ),
+            final_status="unconfirmed",
+            phase="final_result",
+            **extra,
+        )
 
     def _start_background_photo_preparation(
         self,
@@ -602,6 +637,9 @@ class SitioDeBloques(BaseSite):
                     "I've arrived instant",
                     "Eu cheguei Instantaneo",
                     "Eu cheguei Instantâneo",
+                    "Oferta instantánea",
+                    "Oferta instantânea",
+                    "Instant offer",
                 ),
                 (
                     "he llegado instantaneas",
@@ -612,6 +650,8 @@ class SitioDeBloques(BaseSite):
                     "i arrived instant snapshots",
                     "eu cheguei instantaneo",
                     "cheguei instantaneas",
+                    "oferta instantanea",
+                    "instant offer",
                 ),
                 (("he", "i'm", "i've", "eu", "cheguei"), ("llegado", "here", "arrived", "cheguei"), ("instantaneas", "instantaneo", "instant", "snapshots", "offers")),
                 ("selfie", "ruta", "route", "rota"),
@@ -621,7 +661,10 @@ class SitioDeBloques(BaseSite):
                 ("He llegado", "I'm here", "I've arrived", "I arrived", "Eu cheguei", "Cheguei"),
                 ("he llegado", "i'm here", "i've arrived", "i arrived", "eu cheguei", "cheguei"),
                 (("he llegado", "i'm here", "i've arrived", "i arrived", "eu cheguei", "cheguei"),),
-                ("instantaneas", "instantaneo", "instant", "snapshots", "offers", "selfie", "ruta", "route", "rota"),
+                (
+                    "instantaneas", "instantaneo", "instant", "snapshots", "offers", "selfie", "ruta", "route", "rota",
+                    *self._AUTO_HE_LLEGADO,
+                ),
             ),
             EspecificacionDeAccion(
                 "Selfie en ruta",
@@ -653,34 +696,7 @@ class SitioDeBloques(BaseSite):
             progress_callback=progress_callback,
         )
 
-    def execute_extension(
-        self,
-        request: ProcessExecutionRequest,
-        *,
-        local_config: LocalConfig,
-        progress_callback: ProgressCallback | None = None,
-    ) -> SiteExecutionResult:
-        normalized_request = request.model_copy(update={"execution_mode": "extension"})
-        return self._execute_extension(
-            normalized_request,
-            local_config=local_config,
-            progress_callback=progress_callback,
-        )
-
     def _execute_traditional(
-        self,
-        request: ProcessExecutionRequest,
-        *,
-        local_config: LocalConfig,
-        progress_callback: ProgressCallback | None,
-    ) -> SiteExecutionResult:
-        return self._execute_pipeline(
-            request,
-            local_config=local_config,
-            progress_callback=progress_callback,
-        )
-
-    def _execute_extension(
         self,
         request: ProcessExecutionRequest,
         *,
@@ -699,22 +715,19 @@ class SitioDeBloques(BaseSite):
         self._mark_phase_timing("process_started", process_id=getattr(request, "process_id", None))
         self._record_run_stat("process_started", process_id=getattr(request, "process_id", None))
         self._photo_service.validate_atomic_reservation_support()
-        extension_engine_requested = self._use_extension_engine(local_config, request)
         process_id = getattr(request, "process_id", None)
-        self._mark_phase_timing("browser_open_started", engine="extension" if extension_engine_requested else "traditional")
-        self._record_run_stat("browser_open_started", engine="extension" if extension_engine_requested else "traditional")
+        self._mark_phase_timing("browser_open_started", engine="traditional")
+        self._record_run_stat("browser_open_started", engine="traditional")
         session = self._browser_manager.open_clean_session(
             keep_open=local_config.keep_browser_open,
-            enable_extension=extension_engine_requested,
-            extension_overlay=local_config.browser_extension_overlay,
             window_size=(
                 local_config.browser_window_width,
                 local_config.browser_window_height,
             ),
             zoom_percent=local_config.browser_zoom_percent,
         )
-        self._mark_phase_timing("browser_open_done", extension_loaded=session.extension_loaded)
-        self._record_run_stat("browser_open_done", extension_loaded=session.extension_loaded)
+        self._mark_phase_timing("browser_open_done")
+        self._record_run_stat("browser_open_done")
         reserved_photo: ReservedPhoto | None = None
         prepared_photo: BackgroundPhotoPreparation | None = None
         selfie_retry_count = 0
@@ -741,26 +754,8 @@ class SitioDeBloques(BaseSite):
             self.emit_progress(
                 progress_callback,
                 phase="engine",
-                message=f"Motor de flujo activo: {'Extensión' if extension_engine_requested else 'Tradicional'}.",
+                message="Motor de flujo activo: Tradicional.",
             )
-            if extension_engine_requested and not session.extension_loaded:
-                self.emit_progress(
-                    progress_callback,
-                    phase="engine",
-                    message="La extensión no quedó cargada. Fallback automático al flujo tradicional.",
-                )
-            elif extension_engine_requested:
-                self.emit_progress(
-                    progress_callback,
-                    phase="engine",
-                    message="Extensión cargada. Se usarán señales publicadas para acelerar detección de fases cuando estén disponibles.",
-                )
-            if extension_engine_requested:
-                self.emit_progress(
-                    progress_callback,
-                    phase="engine",
-                    message="sesion previa limpiada. contexto nuevo listo",
-                )
             self.emit_progress(progress_callback, phase="login", message=f"Abriendo {self.site_name}/login y esperando solo el formulario minimo...")
             self._mark_phase_timing("login_started", url=self._ENTRY_URL)
             self._record_run_stat("login_started", url=self._ENTRY_URL)
@@ -769,17 +764,15 @@ class SitioDeBloques(BaseSite):
             self._record_timeline_event("session_state_cleared", **cleanup_report)
             self.emit_progress(progress_callback, phase="login", message="estado de sesión limpiado")
             self.emit_progress(progress_callback, phase="login", message="login limpio confirmado")
-            self._capture_extension_debug_if_useful(session, page=page, note="login_page_opened")
             page.set_default_timeout(max(page_timeout_ms, action_timeout_ms))
             login_result = self._perform_login(page, request=request, progress_callback=progress_callback, timeout_ms=max(page_timeout_ms, self._LOGIN_TIMEOUT_MS))
-            self._capture_extension_debug_if_useful(session, page=page, note="login_completed")
             if login_result is not None:
                 self._mark_phase_timing("process_finished", success=login_result.success, final_status=login_result.final_status, phase=login_result.phase)
                 self._record_run_stat("process_finished", success=login_result.success, final_status=login_result.final_status, phase=login_result.phase)
                 self._emit_timing_summary(progress_callback)
                 return login_result
-            self._mark_phase_timing("login_done", url=page.url)
-            self._record_run_stat("login_done", url=page.url)
+            self._mark_phase_timing("login_done", url=self._safe_page_url(page))
+            self._record_run_stat("login_done", url=self._safe_page_url(page))
             self.emit_progress(
                 progress_callback,
                 phase="account_selection",
@@ -801,9 +794,8 @@ class SitioDeBloques(BaseSite):
             self._mark_phase_timing("initial_action_started", action=action_spec.ui_name)
             self._record_run_stat("initial_action_started", action=action_spec.ui_name)
             self._click_action_card(page, action_spec)
-            self._mark_phase_timing("initial_action_clicked", action=action_spec.ui_name, url=page.url)
-            self._record_run_stat("initial_action_clicked", action=action_spec.ui_name, url=page.url)
-            self._capture_extension_debug_if_useful(session, page=page, note="initial_action_clicked")
+            self._mark_phase_timing("initial_action_clicked", action=action_spec.ui_name, url=self._safe_page_url(page))
+            self._record_run_stat("initial_action_clicked", action=action_spec.ui_name, url=self._safe_page_url(page))
             self.emit_progress(progress_callback, phase="initial_action", message="Accion inicial presionada.")
             self.emit_progress(progress_callback, phase="iframe_entry", message="Esperando carga del flujo He llegado dentro del iframe...")
             self._mark_phase_timing("iframe_wait_started", source="flow_root")
@@ -813,11 +805,9 @@ class SitioDeBloques(BaseSite):
                 timeout_ms=max(action_timeout_ms, self._POST_ACTION_TIMEOUT_MS),
                 expected_min_frame_count=frame_count_before_action + 1,
                 session=session,
-                extension_assisted=extension_engine_requested and session.extension_loaded,
             )
-            self._mark_phase_timing("iframe_detected", source="flow_root", url=page.url)
-            self._record_run_stat("iframe_detected", source="flow_root", url=page.url)
-            self._capture_extension_debug_if_useful(session, page=page, note="iframe_flow_detected")
+            self._mark_phase_timing("iframe_detected", source="flow_root", url=self._safe_page_url(page))
+            self._record_run_stat("iframe_detected", source="flow_root", url=self._safe_page_url(page))
             primary_flow_root = self._resolve_primary_flow_root(page, flow_root)
             self._set_active_flow_context(primary_flow_root, page=page, source="flow_root_detected")
             self.emit_progress(progress_callback, phase="iframe_entry", message=flow_root.description)
@@ -852,22 +842,29 @@ class SitioDeBloques(BaseSite):
                 process_id=process_id,
                 prepared_photo=prepared_photo,
                 owner_selfie_path=owner_selfie_path,
-                extension_assisted=extension_engine_requested and session.extension_loaded,
             )
             self._mark_phase_timing("process_finished", success=result.success, final_status=result.final_status, phase=result.phase)
             self._record_run_stat("process_finished", success=result.success, final_status=result.final_status, phase=result.phase)
             self._emit_timing_summary(progress_callback)
             return result
         except ErrorDeFlujo as exc:
+            if self._final_submit_resolved() and exc.phase != "final_result":
+                return self._resultado_tras_clic_final(exc, selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated)
             self._mark_phase_timing("process_finished", success=False, final_status=exc.final_status, phase=exc.phase)
             self._record_run_stat("process_finished", success=False, final_status=exc.final_status, phase=exc.phase)
             self._emit_timing_summary(progress_callback)
             return SiteExecutionResult(success=False, message=exc.message, final_status=exc.final_status, phase=exc.phase, selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated, reserved_photo_id=reserved_photo.photo_id if reserved_photo else None)
         except Exception as exc:
+            if self._final_submit_resolved():
+                return self._resultado_tras_clic_final(exc, selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated)
+            if self._is_cancel_requested():
+                # ProcessService registra la corrida como "cancelled"; el
+                # finally de abajo libera la foto y cierra la sesion.
+                raise
             self._mark_phase_timing("process_finished", success=False, final_status="failed", phase="unexpected")
             self._record_run_stat("process_finished", success=False, final_status="failed", phase="unexpected")
             self._emit_timing_summary(progress_callback)
-            return SiteExecutionResult(success=False, message=f"Fallo en flujo real de {self.site_name}: {exc}", final_status="failed", phase="unexpected", selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated, reserved_photo_id=reserved_photo.photo_id if reserved_photo else None)
+            return SiteExecutionResult(success=False, message=f"Fallo en flujo real de {self.site_name}: {self._sin_token(exc)}", final_status="failed", phase="unexpected", selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated, reserved_photo_id=reserved_photo.photo_id if reserved_photo else None)
         finally:
             try:
                 with suppress(Exception):
@@ -899,7 +896,6 @@ class SitioDeBloques(BaseSite):
         process_id: str | None = None,
         prepared_photo: BackgroundPhotoPreparation | None = None,
         owner_selfie_path: Path | None = None,
-        extension_assisted: bool = False,
     ) -> SiteExecutionResult:
         reserved_photo: ReservedPhoto | None = None
         selfie_retry_count = 0
@@ -907,17 +903,8 @@ class SitioDeBloques(BaseSite):
         self._set_active_flow_context(flow_root, page=page, source="iframe_flow_start")
         self.emit_progress(progress_callback, phase="selfie_stage", message="Usando el iframe de He llegado como contexto principal.")
         self.emit_progress(progress_callback, phase="selfie_stage", message="Validacion de cuenta omitida. Continuando directo al flujo.")
-        if extension_assisted:
-            extension_state = self._extension_state(session, page, note="wait_selfie_stage")
-            if self._extension_phase(extension_state) == "selfie_stage":
-                self._record_engine_resolution(session, extension_state, phase="selfie_stage", source="extension", note="selfie_stage")
-                self.emit_progress(progress_callback, phase="selfie_stage", message="selfie_stage detectado por extensión")
-            else:
-                self._record_engine_resolution(session, None, phase="selfie_stage", source="polling tradicional", note="selfie_stage")
-                self.emit_progress(progress_callback, phase="selfie_stage", message="selfie_stage resuelto por polling tradicional")
-        else:
-            self._record_engine_resolution(session, None, phase="selfie_stage", source="polling tradicional", note="selfie_stage")
-            self.emit_progress(progress_callback, phase="selfie_stage", message="selfie_stage resuelto por polling tradicional")
+        self._record_engine_resolution(session, None, phase="selfie_stage", source="polling tradicional", note="selfie_stage")
+        self.emit_progress(progress_callback, phase="selfie_stage", message="selfie_stage resuelto por polling tradicional")
         try:
             block_context, reserved_photo, selfie_retry_count, deepfakescore_activated = self._complete_selfie_until_block(
                 flow_root,
@@ -930,11 +917,10 @@ class SitioDeBloques(BaseSite):
                 prepared_photo=prepared_photo,
                 owner_selfie_path=owner_selfie_path,
                 session=session,
-                extension_assisted=extension_assisted,
             )
-            if session is not None:
-                self._capture_extension_debug_if_useful(session, page=page, note="block_ready_after_selfie")
             self._set_active_flow_context(block_context, page=page, source="block_context_ready")
+            # Antes del clic: lo que la pagina principal ya decia no confirma nada.
+            self._exitos_previos_en_pagina = self._marcadores_de_exito_en_pagina(page)
             self._observe_flow_state(block_context, page, "block_context_ready")
             active_context = self._get_active_flow_context(
                 page,
@@ -973,10 +959,7 @@ class SitioDeBloques(BaseSite):
                     page=page,
                     progress_callback=progress_callback,
                     session=session,
-                    extension_assisted=extension_assisted,
                 )
-            if session is not None:
-                self._capture_extension_debug_if_useful(session, page=page, note="final_submit_clicked")
             self.emit_progress(progress_callback, phase="final_submit", message="Boton final He llegado presionado y validado.")
             self.emit_progress(progress_callback, phase="final_result", message="Esperando resultado final en iframe...")
             # La URL se captura aqui, en el momento del evento, y con
@@ -999,12 +982,9 @@ class SitioDeBloques(BaseSite):
                 reserved_photo=reserved_photo,
                 progress_callback=progress_callback,
                 session=session,
-                extension_assisted=extension_assisted,
             )
             self._mark_phase_timing("final_result_done", success=result.success, final_status=result.final_status, url=self._safe_page_url(page))
             self._record_run_stat("final_result_done", success=result.success, final_status=result.final_status, url=self._safe_page_url(page))
-            if session is not None:
-                self._capture_extension_debug_if_useful(session, page=page, note="final_result_detected")
             self._observe_flow_state(final_context, page, "final_result_detected")
             self._last_process_debug_export = {
                 "last_url": self._safe_page_url(page),
@@ -1016,11 +996,21 @@ class SitioDeBloques(BaseSite):
             }
             return result
         except ErrorDeFlujo as exc:
-            self._observe_flow_state(self._get_active_flow_context(page, fallback_root=flow_root) or flow_root, page, f"error:{exc.phase}")
+            with suppress(Exception):
+                self._observe_flow_state(self._get_active_flow_context(page, fallback_root=flow_root) or flow_root, page, f"error:{exc.phase}")
+            # Un error declarado por el sitio tras el clic llega con
+            # phase="final_result" y se respeta.
+            if self._final_submit_resolved() and exc.phase != "final_result":
+                return self._resultado_tras_clic_final(exc, selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated, reserved_photo_id=reserved_photo.photo_id if reserved_photo else None)
             return SiteExecutionResult(success=False, message=exc.message, final_status=exc.final_status, phase=exc.phase, selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated, reserved_photo_id=reserved_photo.photo_id if reserved_photo else None)
         except Exception as exc:
-            self._observe_flow_state(self._get_active_flow_context(page, fallback_root=flow_root) or flow_root, page, "error:unexpected")
-            return SiteExecutionResult(success=False, message=f"Fallo en flujo real de {self.site_name}: {exc}", final_status="failed", phase="unexpected", selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated, reserved_photo_id=reserved_photo.photo_id if reserved_photo else None)
+            with suppress(Exception):
+                self._observe_flow_state(self._get_active_flow_context(page, fallback_root=flow_root) or flow_root, page, "error:unexpected")
+            if self._final_submit_resolved():
+                return self._resultado_tras_clic_final(exc, selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated, reserved_photo_id=reserved_photo.photo_id if reserved_photo else None)
+            if self._is_cancel_requested():
+                raise
+            return SiteExecutionResult(success=False, message=f"Fallo en flujo real de {self.site_name}: {self._sin_token(exc)}", final_status="failed", phase="unexpected", selfie_retry_count=selfie_retry_count, deepfakescore_activated=deepfakescore_activated, reserved_photo_id=reserved_photo.photo_id if reserved_photo else None)
         finally:
             if reserved_photo is not None:
                 # Idempotente: si el bucle ya la cerro, esto no repite nada, y nunca
@@ -1050,8 +1040,9 @@ class SitioDeBloques(BaseSite):
 
     def _wait_for_login_outcome(self, page: Page, *, timeout_ms: int) -> str:
         deadline = monotonic() + (timeout_ms / 1000)
-        no_response_deadline = monotonic() + 1.2
+        no_response_deadline = monotonic() + (min(timeout_ms, self._LOGIN_NO_RESPONSE_MS) / 1000)
         while monotonic() < deadline:
+            self._raise_if_cancelled()
             if self._has_any_text_now(page, self._selectors.login_failure_texts):
                 return "failure"
             if self._has_any_action_card_now(page):
@@ -1059,6 +1050,8 @@ class SitioDeBloques(BaseSite):
             if monotonic() >= no_response_deadline and self._is_login_form_ready(page) and self._is_login_submit_available(page):
                 return "no_response"
             self._wait_interval(page, self._POLL_MS)
+        if self._is_login_form_ready(page) and self._is_login_submit_available(page):
+            return "no_response"
         return "timeout"
 
     def _open_login(self, page: Page, *, timeout_ms: int) -> None:
@@ -1165,25 +1158,59 @@ class SitioDeBloques(BaseSite):
         allowed = ", ".join(spec.ui_name for spec in specs)
         raise RuntimeError(f"Accion de {self.site_name} no soportada: '{action_name}'. Opciones validas: {allowed}")
 
-    def _click_action_card(self, page: Page, action_spec: EspecificacionDeAccion) -> None:
+    def _recuadros_del_flujo(self, pagina) -> list:
+        return [f for f in pagina.frames if f != pagina.main_frame and self._frame_looks_like_flow(f)]
+
+    def _buscar_tarjeta_de_accion(
+        self, page: Page, action_spec: EspecificacionDeAccion
+    ) -> tuple[Locator | None, int, list[str]]:
         candidates = self._action_card_candidates(page)
+        best_locator: Locator | None = None
+        best_score = best_length = 0
+        textos: list[str] = []
+        for index in range(candidates.count()):
+            locator = candidates.nth(index)
+            if not self._locator_is_clickable_candidate(locator):
+                continue
+            text = self._candidate_text(locator)
+            if text:
+                textos.append(text)
+            score = self._score_action_match(text, action_spec)
+            # A igualdad de puntos gana el texto mas corto: el boton antes que
+            # la tarjeta que lo contiene.
+            if score > best_score or (score == best_score and score > 0 and len(text) < best_length):
+                best_locator, best_score, best_length = locator, score, len(text)
+        return best_locator, best_score, textos
+
+    def _repetir_accion_inicial(self, page: Page, action_spec: EspecificacionDeAccion) -> bool:
+        """Vuelve a pulsar la accion si el primer click se perdio en un aviso.
+
+        Solo si no se abrio nada (ni dialogo ni iframe del flujo) y con un
+        click normal, nunca forzado.
+        """
+
+        if self._hay_dialogo_abierto(page) or self._has_any_selector_now(page, self._selectors.flow_iframe_selectors):
+            return False
+        try:
+            tarjeta, puntos, _textos = self._buscar_tarjeta_de_accion(page, action_spec)
+            if tarjeta is None or puntos < 80:
+                return False
+            tarjeta.click(timeout=2_000)
+        except Exception:  # noqa: BLE001 - se reintenta en la siguiente vuelta
+            return False
+        self._record_timeline_event("accion_inicial_repetida", action=action_spec.ui_name)
+        self._record_run_stat("accion_inicial_repetida", action=action_spec.ui_name)
+        return True
+
+    def _click_action_card(self, page: Page, action_spec: EspecificacionDeAccion) -> None:
         deadline = monotonic() + (self._ACTION_BUTTON_TIMEOUT_MS / 1000)
         best_locator: Locator | None = None
         best_score = 0
         last_seen_texts: list[str] = []
         while monotonic() < deadline:
-            count = candidates.count()
-            for index in range(count):
-                locator = candidates.nth(index)
-                if not self._locator_is_clickable_candidate(locator):
-                    continue
-                text = self._candidate_text(locator)
-                if text:
-                    last_seen_texts.append(text)
-                score = self._score_action_match(text, action_spec)
-                if score > best_score:
-                    best_score = score
-                    best_locator = locator
+            self._raise_if_cancelled()
+            self._despejar_avisos_del_panel(page)
+            best_locator, best_score, last_seen_texts = self._buscar_tarjeta_de_accion(page, action_spec)
             if best_locator is not None and best_score >= 80:
                 self._click_locator_resilient(
                     best_locator,
@@ -1202,11 +1229,17 @@ class SitioDeBloques(BaseSite):
         seen = ", ".join(dict.fromkeys(last_seen_texts[:10])) or "sin textos visibles"
         raise ErrorDeFlujo("action_select", f"No se encontro la accion '{action_spec.ui_name}' con variantes por idioma. Textos visibles: {seen}")
 
-    def _wait_for_flow_root(self, page: Page, action_spec: EspecificacionDeAccion, *, timeout_ms: int, expected_min_frame_count: int = 0, session=None, extension_assisted: bool = False) -> FlowRoot:
+    def _wait_for_flow_root(self, page: Page, action_spec: EspecificacionDeAccion, *, timeout_ms: int, expected_min_frame_count: int = 0, session=None) -> FlowRoot:
         started_at = monotonic()
         deadline = monotonic() + (timeout_ms / 1000)
+        repeticiones = 0
+        repetir_desde = started_at + self._REPETIR_ACCION_TRAS_S
         while monotonic() < deadline:
             self._raise_if_cancelled()
+            if self._cerrar_dialogos_ajenos(page, momento="espera_flujo"):
+                # Un aviso abierto se traga el click de la accion: si habia
+                # uno, no se espera para repetirlo.
+                repetir_desde = monotonic()
             ready_root = self._find_pre_selfie_context_now(page)
             if ready_root is not None:
                 self._record_engine_resolution(session, None, phase="iframe_entry", source="polling tradicional", note="pre_selfie_ready")
@@ -1216,14 +1249,6 @@ class SitioDeBloques(BaseSite):
                     description="Pantalla de verificacion detectada.",
                     is_iframe=ready_root is not page,
                 )
-            if extension_assisted:
-                extension_state = self._extension_state(session, page, note="wait_iframe_entry")
-                extension_phase = self._extension_phase(extension_state)
-                if extension_state is not None and extension_phase in {"iframe_entry", "selfie_stage"}:
-                    frame = self._find_any_live_flow_frame(page)
-                    if frame is not None:
-                        self._record_engine_resolution(session, extension_state, phase="iframe_entry", source="extension", note="iframe_entry")
-                        return FlowRoot(root=frame, phase="iframe_detect", description=f"Pantalla siguiente detectada por la extensión dentro del iframe {self._describe_frame(frame)}.", is_iframe=True)
             frame = self._find_action_frame(page, action_spec, expected_min_frame_count=expected_min_frame_count)
             modal = self._find_action_modal(page, action_spec)
             modal_score = self._score_modal_root(modal, action_spec) if modal is not None else 0
@@ -1241,6 +1266,15 @@ class SitioDeBloques(BaseSite):
                     return FlowRoot(root=no_block_frame, phase="iframe_detect", description=f"Mensaje de bloque detectado dentro del iframe {self._describe_frame(no_block_frame)}.", is_iframe=True)
                 if self._has_any_text_now(page, self._selectors.no_block_texts):
                     return FlowRoot(root=page, phase="modal_check", description="Pantalla siguiente detectada en el DOM principal mediante mensaje de bloque.", is_iframe=False)
+            if repeticiones < self._MAX_REPETICIONES_DE_ACCION and monotonic() >= repetir_desde:
+                if monotonic() >= repetir_desde + 2:
+                    # Lleva rato delante y no es ninguna pantalla conocida del
+                    # flujo: es un aviso nuevo.
+                    self._cerrar_dialogos_ajenos(page, momento="espera_flujo_atascada", antes_de_empezar=True)
+                if self._repetir_accion_inicial(page, action_spec):
+                    repeticiones += 1
+                    repetir_desde = monotonic() + self._REPETIR_ACCION_TRAS_S
+                    deadline = max(deadline, monotonic() + self._POST_ACTION_TIMEOUT_MS / 1000)
             self._wait_interval(page, self._POLL_MS)
         raise ErrorDeFlujo("iframe_detect", "No se detecto la siguiente pantalla despues del boton inicial. Se revisaron modal principal e iframes visibles, pero no aparecieron Cuenta prestada, carga de foto ni mensajes de bloque.", final_status="iframe_failed")
 
@@ -1342,7 +1376,7 @@ class SitioDeBloques(BaseSite):
         return score
 
     def _describe_frame(self, frame: Frame) -> str:
-        frame_url = (getattr(frame, "url", "") or "").strip()
+        frame_url = self._sin_token((getattr(frame, "url", "") or "").strip())
         frame_title = self._frame_title(frame)
         if frame_url and frame_title:
             return f"{frame_title} ({frame_url})"
@@ -1359,14 +1393,36 @@ class SitioDeBloques(BaseSite):
         deadline = monotonic() + (timeout_ms / 1000)
         no_block_seen = False
         while monotonic() < deadline:
-            if self._root_has_positive_flow_signal(root) or self._has_positive_flow_signal(page, baseline_frame_count=baseline_frame_count):
+            if self._has_real_flow_signal(root, page):
                 return None
-            if self._has_any_text_now(root, self._selectors.no_block_texts) or self._has_any_text_now(page, self._selectors.no_block_texts):
+            # El texto se mira ANTES que el numero de frames: el "no hay bloque"
+            # sale dentro del iframe, que por si solo ya es un frame mas.
+            if (
+                self._has_any_text_now(root, self._selectors.no_block_texts)
+                or self._has_any_text_now(page, self._selectors.no_block_texts)
+                or self._find_frame_with_text(page, self._selectors.no_block_texts) is not None
+            ):
                 no_block_seen = True
+            elif not no_block_seen and self._has_positive_flow_signal(page, baseline_frame_count=baseline_frame_count):
+                return None
             self._wait_interval(page, self._POLL_MS)
-        if no_block_seen and not self._root_has_positive_flow_signal(root) and not self._has_positive_flow_signal(page, baseline_frame_count=baseline_frame_count):
+        if no_block_seen and not self._has_real_flow_signal(root, page):
             return f"No hay bloque disponible en {self.site_name} para la accion seleccionada."
         return None
+
+    def _has_real_flow_signal(self, root: Page | Frame | Locator, page: Page) -> bool:
+        """Contenido propio del flujo: input de foto, botones o datos del bloque.
+
+        No cuenta la URL ni que haya un frame mas: el iframe que dice "no hay
+        bloque" tiene las dos cosas.
+        """
+
+        candidates = [root, page, *(frame for frame in page.frames if frame != page.main_frame)]
+        verification_texts = self._selectors.verification_start_texts + self._selectors.owner_verification_texts
+        for candidate in candidates:
+            if self._root_has_positive_flow_signal(candidate) or self._has_any_text_now(candidate, verification_texts):
+                return True
+        return self._has_strong_block_signal(root)
 
     def _has_positive_flow_signal(self, page: Page, *, baseline_frame_count: int = 0) -> bool:
         if baseline_frame_count > 0 and len(page.frames) > baseline_frame_count:
@@ -1477,63 +1533,39 @@ class SitioDeBloques(BaseSite):
         prepared_photo: BackgroundPhotoPreparation | None = None,
         owner_selfie_path: Path | None = None,
         session=None,
-        extension_assisted: bool = False,
     ) -> tuple[Page | Frame | Locator, ReservedPhoto | None, int, bool]:
         deepfakescore_activated = False
         current_root = root
         attempt = 1
         while True:
-            self._raise_if_cancelled()
-            if extension_assisted:
-                extension_state = self._extension_state(session, page, note="dispatch_selfie_loop")
-                extension_phase = self._extension_phase(extension_state)
-                phase_action = self._extension_phase_action(extension_phase)
-                if phase_action in {"loading", "block", "final"}:
-                    self._record_engine_resolution(
-                        session,
-                        extension_state,
-                        phase=extension_phase,
-                        source="extension",
-                        note=f"dispatch:{extension_phase}",
-                    )
-                    self.emit_progress(
-                        progress_callback,
-                        phase="processing_loading_after_continue" if phase_action == "loading" else "block_read",
-                        message=f"Extensión reporta fase actual {extension_phase}. Se omiten fases anteriores.",
-                    )
-                    if phase_action == "loading":
-                        block_context = self._wait_for_block_context(
-                            current_root,
-                            page=page,
-                            timeout_ms=block_wait_ms,
-                            progress_callback=progress_callback,
-                            session=session,
-                            extension_assisted=extension_assisted,
-                        )
-                        return block_context, None, max(attempt - 1, 0), deepfakescore_activated
-                    block_context = self._resolve_block_context(page, current_root) or current_root
-                    return block_context, None, max(attempt - 1, 0), deepfakescore_activated
-            attempt_label = self._format_retry_attempt_label(attempt, max_selfie_retries)
-            current_root = self._resolve_selfie_retry_root(page, current_root)
-            self.emit_progress(progress_callback, phase="selfie_stage", message=f"Selfie detectada dentro del iframe. Intento {attempt_label}.")
-            if attempt >= 2:
-                self.emit_progress(progress_callback, phase="selfie_retry_if_needed", message="Selfie subida mas de una vez. Marca de multiples selfies activada.")
-                self.emit_progress(progress_callback, phase="selfie_retry_if_needed", message=f"Reintentando con nueva foto. Intento {attempt_label}.")
-            current_root = self._complete_pre_selfie_account_step(
-                current_root,
-                page=page,
-                progress_callback=progress_callback,
-                timeout_ms=action_timeout_ms,
-            )
-            current_root = self._complete_owner_verification_selfie_step(
-                current_root,
-                page=page,
-                progress_callback=progress_callback,
-                timeout_ms=action_timeout_ms,
-            )
+            # La foto preparada en segundo plano (la primera o la de un
+            # reintento) se libera si algo falla antes de llegar a usarla.
+            try:
+                self._raise_if_cancelled()
+                attempt_label = self._format_retry_attempt_label(attempt, max_selfie_retries)
+                current_root = self._resolve_selfie_retry_root(page, current_root)
+                self.emit_progress(progress_callback, phase="selfie_stage", message=f"Selfie detectada dentro del iframe. Intento {attempt_label}.")
+                if attempt >= 2:
+                    self.emit_progress(progress_callback, phase="selfie_retry_if_needed", message="Selfie subida mas de una vez. Marca de multiples selfies activada.")
+                    self.emit_progress(progress_callback, phase="selfie_retry_if_needed", message=f"Reintentando con nueva foto. Intento {attempt_label}.")
+                current_root = self._complete_pre_selfie_account_step(
+                    current_root,
+                    page=page,
+                    progress_callback=progress_callback,
+                    timeout_ms=action_timeout_ms,
+                )
+                current_root = self._complete_owner_verification_selfie_step(
+                    current_root,
+                    page=page,
+                    progress_callback=progress_callback,
+                    timeout_ms=action_timeout_ms,
+                )
+            except BaseException:
+                self._discard_background_photo(prepared_photo, progress_callback=progress_callback)
+                raise
             self.emit_progress(progress_callback, phase="selfie_stage", message="Preparando foto para el input selfie...")
-            self._mark_phase_timing("selfie_input_detected", attempt=attempt, url=page.url)
-            self._record_run_stat("selfie_input_detected", attempt=attempt, url=page.url)
+            self._mark_phase_timing("selfie_input_detected", attempt=attempt, url=self._safe_page_url(page))
+            self._record_run_stat("selfie_input_detected", attempt=attempt, url=self._safe_page_url(page))
             selfie_input_detected_at = monotonic()
             reserved_photo = None
             # Frontera entre "reservada sin subir" y "pudo llegar al sitio".
@@ -1541,6 +1573,7 @@ class SitioDeBloques(BaseSite):
             upload_path: Path
             upload_name: str
             if owner_selfie_path is not None:
+                self._discard_background_photo(prepared_photo, progress_callback=progress_callback)
                 upload_path = owner_selfie_path
                 upload_name = owner_selfie_path.name
                 self._record_timeline_event("owner_selfie_primary_upload_used", attempt=attempt, file_name=upload_name)
@@ -1557,7 +1590,7 @@ class SitioDeBloques(BaseSite):
             prepared_photo = None
             try:
                 self.emit_progress(progress_callback, phase="selfie_stage", message="Subiendo la foto dentro del iframe o contenedor activo...")
-                file_input = self._require_photo_input(current_root, timeout_ms=action_timeout_ms)
+                file_input = self._require_photo_input(current_root, timeout_ms=action_timeout_ms, page=page)
                 self.emit_progress(progress_callback, phase="selfie_stage", message="Input file encontrado.")
                 self._observe_flow_state(current_root, page, "selfie_input_detected")
                 self.emit_progress(progress_callback, phase="selfie_stage", message=f"Foto usada en intento {attempt}: {upload_name}.")
@@ -1590,22 +1623,11 @@ class SitioDeBloques(BaseSite):
                 continue_button = self._require_continue_button(current_root)
                 self.emit_progress(progress_callback, phase="selfie_stage", message="Continuar encontrado.")
                 self._continue_from_modal(current_root, continue_button=continue_button)
-                self._mark_phase_timing("continue_clicked", attempt=attempt, url=page.url)
-                self._record_run_stat("continue_clicked", attempt=attempt, url=page.url)
+                self._mark_phase_timing("continue_clicked", attempt=attempt, url=self._safe_page_url(page))
+                self._record_run_stat("continue_clicked", attempt=attempt, url=self._safe_page_url(page))
                 self._observe_flow_state(current_root, page, "continue_clicked")
                 self.emit_progress(progress_callback, phase="selfie_stage", message="Continuar presionado.")
                 resolution_source = "polling tradicional"
-                if extension_assisted:
-                    extension_state = self._extension_state(session, page, note="wait_loading_after_continue")
-                    extension_phase = self._extension_phase(extension_state)
-                    if self._extension_phase_is_at_least(extension_phase, "loading_after_continue") or extension_phase == "return_to_selfie":
-                        resolution_source = "extension"
-                        self._record_engine_resolution(session, extension_state, phase=extension_phase, source="extension", note="loading_after_continue")
-                        self.emit_progress(
-                            progress_callback,
-                            phase="processing_loading_after_continue",
-                            message="espera selfie_stage -> loading_after_continue resuelta por extensión",
-                        )
                 if resolution_source == "polling tradicional":
                     self._record_engine_resolution(session, None, phase="loading_after_continue", source="polling tradicional", note="loading_after_continue")
                     self.emit_progress(
@@ -1615,21 +1637,20 @@ class SitioDeBloques(BaseSite):
                     )
                 self.emit_progress(progress_callback, phase="processing_loading_after_continue", message="Esperando validacion de selfie...")
                 self.emit_progress(progress_callback, phase="processing_loading_after_continue", message="Esperando aparicion del bloque...")
-                self._record_run_stat("site_processing_started", attempt=attempt, url=page.url)
-                self._mark_phase_timing("selfie_validation_started", attempt=attempt, url=page.url)
-                self._mark_phase_timing("block_wait_started", attempt=attempt, url=page.url)
+                self._record_run_stat("site_processing_started", attempt=attempt, url=self._safe_page_url(page))
+                self._mark_phase_timing("selfie_validation_started", attempt=attempt, url=self._safe_page_url(page))
+                self._mark_phase_timing("block_wait_started", attempt=attempt, url=self._safe_page_url(page))
                 block_context = self._wait_for_block_context(
                     current_root,
                     page=page,
                     timeout_ms=block_wait_ms,
                     progress_callback=progress_callback,
                     session=session,
-                    extension_assisted=extension_assisted,
                 )
                 self._observe_flow_state(block_context, page, "block_detected")
-                self._mark_phase_timing("block_detected", attempt=attempt, url=page.url)
-                self._record_run_stat("block_detected", attempt=attempt, url=page.url)
-                self._record_run_stat("block_visual_detected", attempt=attempt, url=page.url)
+                self._mark_phase_timing("block_detected", attempt=attempt, url=self._safe_page_url(page))
+                self._record_run_stat("block_detected", attempt=attempt, url=self._safe_page_url(page))
+                self._record_run_stat("block_visual_detected", attempt=attempt, url=self._safe_page_url(page))
                 if attempt >= 2:
                     self.emit_progress(progress_callback, phase="block_read", message="Retry exitoso, bloque detectado.")
                     self.emit_progress(progress_callback, phase="block_read", message="Reenganchando al flujo normal desde retry/selfie hacia block_read.")
@@ -1665,10 +1686,13 @@ class SitioDeBloques(BaseSite):
                         )
                     current_root = self._resolve_selfie_retry_root(page, current_root)
                     self._set_active_flow_context(current_root, page=page, source="return_to_selfie")
-                    prepared_photo = self._start_background_photo_preparation(
-                        process_id=process_id,
-                        progress_callback=progress_callback,
-                    )
+                    # Con selfie del titular no se toca el pool.
+                    prepared_photo = None
+                    if owner_selfie_path is None:
+                        prepared_photo = self._start_background_photo_preparation(
+                            process_id=process_id,
+                            progress_callback=progress_callback,
+                        )
                     attempt += 1
                     continue
                 # Cualquier otro fallo de flujo (timeout de bloque, no aparece
@@ -1725,8 +1749,8 @@ class SitioDeBloques(BaseSite):
             phase="account_selection",
             error_message="No se pudo presionar 'Iniciar verificacion' dentro del flujo activo.",
         )
-        self._record_timeline_event("pre_selfie_account_step_done", url=page.url)
-        self._record_run_stat("pre_selfie_account_step_done", url=page.url)
+        self._record_timeline_event("pre_selfie_account_step_done", url=self._safe_page_url(page))
+        self._record_run_stat("pre_selfie_account_step_done", url=self._safe_page_url(page))
 
         deadline = monotonic() + (min(max(timeout_ms, 8_000), 15_000) / 1000)
         current_root = root
@@ -1777,33 +1801,43 @@ class SitioDeBloques(BaseSite):
         # Intentar omitir cuando no hay opciones no cuesta casi nada y no
         # hace dano: contesta "ausente" y sigue.
         self._capturar(root, "dialogo_del_propietario")
-        self._omitir_verificacion_del_propietario(root, progress_callback=progress_callback)
-        etiquetas = (
-            self._selectors.self_owner_continue_texts
-            + self._selectors.continue_texts
-            + self._selectors.owner_verification_continue_texts
-        )
-        continue_button = self._esperar_boton_de_continuar(root, etiquetas)
-        self._capturar(
-            root,
-            "tras_omitir_verificacion",
-            hay_boton=continue_button is not None,
-        )
-        if continue_button is None:
-            continue_button = self._find_best_text_candidate(root, etiquetas)
-        if continue_button is None:
-            return root
+        # Primero la verificacion por video: si la cuenta ya tiene las 3
+        # selfies del dueno, su "Continuar" esta activo y se usa. Si no, se
+        # omite como siempre.
+        por_video = self._intentar_verificacion_por_video(root, progress_callback=progress_callback)
+        if not por_video:
+            self._omitir_verificacion_del_propietario(root, progress_callback=progress_callback)
+            etiquetas = (
+                self._selectors.self_owner_continue_texts
+                + self._selectors.continue_texts
+                + self._selectors.owner_verification_continue_texts
+            )
+            continue_button = self._esperar_boton_de_continuar(root, etiquetas)
+            self._capturar(
+                root,
+                "tras_omitir_verificacion",
+                hay_boton=continue_button is not None,
+            )
+            if continue_button is None:
+                continue_button = self._find_best_text_candidate(root, etiquetas)
+            if continue_button is None:
+                return root
 
-        self.emit_progress(progress_callback, phase="account_selection", message="Verificacion del propietario detectada. Continuando con selfie propia...")
-        self._click_locator_fast_or_resilient(
-            continue_button,
-            phase="account_selection",
-            error_message="No se pudo presionar 'Continuar con selfie' dentro del flujo activo.",
-        )
-        self._record_timeline_event("owner_verification_selfie_step_done", url=page.url)
-        self._record_run_stat("owner_verification_selfie_step_done", url=page.url)
+            self.emit_progress(progress_callback, phase="account_selection", message="Verificacion del propietario detectada. Continuando con selfie propia...")
+            self._click_locator_fast_or_resilient(
+                continue_button,
+                phase="account_selection",
+                error_message="No se pudo presionar 'Continuar con selfie' dentro del flujo activo.",
+            )
+        self._record_timeline_event("owner_verification_selfie_step_done", url=self._safe_page_url(page), por_video=por_video)
+        self._record_run_stat("owner_verification_selfie_step_done", url=self._safe_page_url(page), por_video=por_video)
 
-        deadline = monotonic() + (min(max(timeout_ms, 8_000), 15_000) / 1000)
+        espera_ms = (
+            self.ESPERA_TRAS_VIDEO_MS if por_video else min(max(timeout_ms, 8_000), 15_000)
+        )
+        empezo = monotonic()
+        deadline = empezo + espera_ms / 1000
+        ultimo_aviso = empezo
         current_root = root
         while monotonic() < deadline:
             self._raise_if_cancelled()
@@ -1811,11 +1845,23 @@ class SitioDeBloques(BaseSite):
             if self._has_photo_input_now(current_root):
                 self._set_active_flow_context(current_root, page=page, source="owner_verification_selfie_step")
                 self.emit_progress(progress_callback, phase="selfie_stage", message="Input selfie habilitado despues de continuar con selfie.")
+                if por_video:
+                    self._anotar("verificacion_por_video_terminada", segundos=round(monotonic() - empezo, 1))
                 return current_root
-            self._wait_interval(current_root, self._POLL_MS)
+            if por_video:
+                ultimo_aviso = self._mientras_verifica_el_video(
+                    page, empezo=empezo, ultimo_aviso=ultimo_aviso, progress_callback=progress_callback
+                )
+                self._wait_interval(current_root, self.SONDEO_VIDEO_MS)
+            else:
+                self._wait_interval(current_root, self._POLL_MS)
         raise ErrorDeFlujo(
             "photo_upload",
-            "Se eligio continuar con selfie, pero no aparecio el input de imagen.",
+            (
+                f"La verificacion por video no termino en {espera_ms // 60_000} minutos: no aparecio el input de la selfie."
+                if por_video
+                else "Se eligio continuar con selfie, pero no aparecio el input de imagen."
+            ),
         )
 
     # Cuanto se espera a que aparezca el boton de seguir tras elegir una
@@ -1942,60 +1988,15 @@ class SitioDeBloques(BaseSite):
         timeout_ms: int,
         progress_callback: ProgressCallback | None,
         session=None,
-        extension_assisted: bool = False,
     ) -> Page | Frame | Locator:
         deadline = monotonic() + (timeout_ms / 1000)
         poll_iteration = 0
-        extension_block_hint = False
-        extension_return_hint = False
-        extension_state = None
         fallback_reason = "phase_unknown"
+        rebote_desde: float | None = None
         while monotonic() < deadline:
             self._raise_if_cancelled()
+            self._cerrar_dialogos_ajenos(page, momento="espera_bloque")
             poll_iteration += 1
-            extension_phase = "unknown"
-            if extension_assisted:
-                extension_state = self._extension_state(session, page, note="wait_block_read_ready")
-                extension_phase = self._extension_phase(extension_state)
-                if self._extension_phase_is_at_least(extension_phase, "block_read_ready"):
-                    extension_block_hint = True
-                    fallback_reason = f"phase_{extension_phase}"
-                    self.emit_progress(
-                        progress_callback,
-                        phase="block_read",
-                        message="Extensión detectó block_read_ready. Se usa como fuente primaria.",
-                    )
-                elif extension_phase == "return_to_selfie":
-                    extension_return_hint = True
-                    fallback_reason = "phase_return_to_selfie"
-                elif extension_phase != "unknown":
-                    fallback_reason = f"phase_{extension_phase}"
-            if extension_assisted and extension_phase == "unknown":
-                extension_resolution = ExtensionFlowEngine.resolve_block_read_ready(
-                    session=session,
-                    page=page,
-                    note="wait_block_read_ready",
-                )
-                extension_state = extension_resolution.state
-                if extension_resolution.resolved:
-                    extension_block_hint = True
-                    self.emit_progress(
-                        progress_callback,
-                        phase="block_read",
-                        message="Extensión detectó block_read_ready. Se usa como fuente primaria.",
-                    )
-                else:
-                    fallback_reason = extension_resolution.reason
-                    extension_resolution = ExtensionFlowEngine.resolve_return_to_selfie(
-                        session=session,
-                        page=page,
-                        note="wait_return_to_selfie",
-                    )
-                    extension_state = extension_resolution.state
-                    if extension_resolution.resolved:
-                        extension_return_hint = True
-                    else:
-                        fallback_reason = extension_resolution.reason
             current_context = self._resolve_current_flow_context(page, root)
             block_context = self._resolve_block_context(page, current_context) or current_context
             current_context_text = self._normalized_root_text(block_context)
@@ -2004,56 +2005,6 @@ class SitioDeBloques(BaseSite):
             block_signals = self._collect_block_signals(block_context)
             processing_signals = self._collect_processing_signals(current_context)
             selfie_diagnostics = self._selfie_signal_diagnostics(current_context)
-            if extension_block_hint:
-                self._record_engine_resolution(
-                    session,
-                    extension_state,
-                    phase="block_read_ready",
-                    source="extension",
-                    note="block_read:phase_match",
-                )
-                self.emit_progress(
-                    progress_callback,
-                    phase="block_read",
-                    message="espera de bloque resuelta por extensión",
-                )
-                return block_context
-            if extension_return_hint:
-                self._record_engine_resolution(
-                    session,
-                    extension_state,
-                    phase="return_to_selfie",
-                    source="extension",
-                    note="selfie_retry:phase_match",
-                )
-                self.emit_progress(
-                    progress_callback,
-                    phase="selfie_retry_if_needed",
-                    message="return_to_selfie resuelto por extensión",
-                )
-                structural_sources = [
-                    name
-                    for name in ("file_input", "user_avatar", "continue_button", "selfie_form", "account_options")
-                    if selfie_signals.get(name, False)
-                ]
-                textual_sources = [
-                    name
-                    for name in ("selfie_text", "account_options")
-                    if selfie_signals.get(name, False)
-                ]
-                raise ErrorDeFlujo(
-                    "photo_upload",
-                    (
-                        "Retorno a selfie detectado. "
-                        f"user_avatar={'si' if selfie_signals['user_avatar'] else 'no'}, "
-                        f"Continuar={'si' if selfie_signals['continue_button'] else 'no'}, "
-                        f"texto_selfie={'si' if selfie_signals['selfie_text'] else 'no'}, "
-                        "sin senales fuertes de bloque. "
-                        f"Activadores deepfakescore estructurales: {', '.join(structural_sources) if structural_sources else 'ninguno'}. "
-                        f"textuales: {', '.join(textual_sources) if textual_sources else 'ninguno'}."
-                    ),
-                    final_status="selfie_retry",
-                )
             self.emit_progress(
                 progress_callback,
                 phase="block_read",
@@ -2107,7 +2058,19 @@ class SitioDeBloques(BaseSite):
                 self.emit_progress(progress_callback, phase="block_read", message="Bloque detectado.")
                 return block_context
             selfie_retry_reason = self._selfie_retry_reason(current_context, selfie_signals)
-            if selfie_retry_reason is not None:
+            if selfie_retry_reason is None:
+                rebote_desde = None
+            else:
+                # La pantalla de selfie sigue pintada mientras el sitio valida:
+                # solo es rechazo si se mantiene, y mas si aun hay carga.
+                ahora = monotonic()
+                if rebote_desde is None:
+                    rebote_desde = ahora
+                llevamos_ms = (ahora - rebote_desde) * 1000
+                validando = self._processing_phase_visible(current_context) or any(processing_signals.values())
+                if llevamos_ms < self._SELFIE_REBOUND_STABLE_MS or (validando and llevamos_ms < self._SELFIE_REBOUND_WAIT_MS):
+                    self._wait_interval(page, self._BLOCK_WAIT_POLL_MS)
+                    continue
                 self._record_engine_resolution(
                     session,
                     None,
@@ -2328,11 +2291,15 @@ class SitioDeBloques(BaseSite):
                 return root.is_visible()
             except Exception:
                 return False
-        try:
-            _ = self._normalized_root_text(root)
-            return True
-        except Exception:
-            return False
+        # Leer el texto no sirve de prueba: _normalized_root_text se traga el
+        # error y un iframe ya retirado parecia vivo.
+        is_detached = getattr(root, "is_detached", None)
+        if callable(is_detached):
+            try:
+                return not is_detached()
+            except Exception:
+                return False
+        return True
 
     def _root_is_iframe_flow(self, root: Page | Frame | Locator) -> bool:
         if isinstance(root, Locator):
@@ -2343,7 +2310,7 @@ class SitioDeBloques(BaseSite):
     def _describe_live_flow_context(self, root: Page | Frame | Locator) -> str:
         if isinstance(root, Locator):
             return "modal/dom principal"
-        frame_url = (getattr(root, "url", "") or "").strip()
+        frame_url = self._sin_token((getattr(root, "url", "") or "").strip())
         frame_title = self._frame_title(root)
         return f"iframe {frame_title or '-'} {frame_url or '-'}".strip()
 
@@ -2491,7 +2458,6 @@ class SitioDeBloques(BaseSite):
         page: Page,
         progress_callback: ProgressCallback | None,
         session=None,
-        extension_assisted: bool = False,
     ) -> Page | Frame | Locator:
         if self._final_submit_resolved():
             return root
@@ -2519,17 +2485,6 @@ class SitioDeBloques(BaseSite):
                 ),
             )
             try:
-                if extension_assisted:
-                    extension_state = self._extension_state(session, page, note="wait_final_submit_ready")
-                    extension_phase = self._extension_phase(extension_state)
-                    if self._extension_phase_is_at_least(extension_phase, "final_submit_ready"):
-                        resolution_reported = True
-                        self._record_engine_resolution(session, extension_state, phase=extension_phase, source="extension", note="final_submit")
-                        self.emit_progress(
-                            progress_callback,
-                            phase="final_submit",
-                            message="espera block_read_ready -> final_submit_ready resuelta por extensión",
-                        )
                 self._wait_for_enabled(
                     button,
                     timeout_ms=2_000,
@@ -2554,6 +2509,7 @@ class SitioDeBloques(BaseSite):
                 # Antes este bloque reintentaba hasta 3 veces y _click_locator_resilient
                 # escalaba a force=True, Space y Enter, de modo que una sola corrida podia
                 # activar "He llegado" hasta 12 veces y aceptar el bloque por duplicado.
+                self._esperar_boton_pulsable(button, page=page)
                 self._mark_final_submit_clicked()
                 dispatch_error = self._dispatch_final_click_once(
                     button,
@@ -2674,78 +2630,14 @@ class SitioDeBloques(BaseSite):
         reserved_photo: ReservedPhoto | None,
         progress_callback: ProgressCallback | None,
         session=None,
-        extension_assisted: bool = False,
     ) -> SiteExecutionResult:
         deadline = monotonic() + (timeout_ms / 1000)
         iframe_root = self._resolve_iframe_final_context(page, root)
         baseline_signature = self._result_signature(iframe_root)
         inferred_success_since: float | None = None
-        extension_final_hint = False
-        extension_state = None
         fallback_reason = "phase_unknown"
         while monotonic() < deadline:
             self._raise_if_cancelled()
-            extension_phase = "unknown"
-            if extension_assisted:
-                extension_state = self._extension_state(session, page, note="wait_final_result_ready")
-                extension_phase = self._extension_phase(extension_state)
-                if extension_phase == "final_result_ready":
-                    extension_final_hint = True
-                    fallback_reason = "phase_final_result_ready"
-                    self.emit_progress(
-                        progress_callback,
-                        phase="final_result",
-                        message="Extensión detectó final_result_ready. Se usa como fuente primaria.",
-                    )
-                elif extension_phase != "unknown":
-                    fallback_reason = f"phase_{extension_phase}"
-            if extension_assisted and extension_phase == "unknown":
-                extension_resolution = ExtensionFlowEngine.resolve_final_result_ready(
-                    session=session,
-                    page=page,
-                    note="wait_final_result_ready",
-                )
-                extension_state = extension_resolution.state
-                if extension_resolution.resolved:
-                    extension_final_hint = True
-                    self.emit_progress(
-                        progress_callback,
-                        phase="final_result",
-                        message="Extensión detectó final_result_ready. Se usa como fuente primaria.",
-                    )
-                else:
-                    fallback_reason = extension_resolution.reason
-            if extension_final_hint:
-                self._record_engine_resolution(
-                    session,
-                    extension_state,
-                    phase="final_result_ready",
-                    source="extension",
-                    note="final_result:phase_match",
-                )
-                self.emit_progress(
-                    progress_callback,
-                    phase="final_result",
-                    message="final_result_ready resuelto por extensión",
-                )
-                return SiteExecutionResult(
-                    success=True,
-                    message=(
-                        f"Proceso completado correctamente en {self.site_name}. "
-                        f"Precio: {block_price}. Estacion: {station_name}. "
-                        f"Horario: {block_time}. Duracion: {block_duration}."
-                    ),
-                    final_status="success",
-                    phase="final_result",
-                    station_name=station_name,
-                    block_price=block_price,
-                    block_time=block_time,
-                    block_duration=block_duration,
-                    selfie_retry_count=selfie_retry_count,
-                    deepfakescore_retries=selfie_retry_count,
-                    deepfakescore_activated=deepfakescore_activated,
-                    reserved_photo_id=reserved_photo.photo_id if reserved_photo else None,
-                )
             current_root = self._resolve_iframe_final_context(page, iframe_root)
             root_text = self._normalized_root_text(current_root)
             reaction = self._collect_final_iframe_state(current_root, baseline_signature=baseline_signature)
@@ -2757,6 +2649,12 @@ class SitioDeBloques(BaseSite):
                     "final_result",
                     f"Se presiono el boton final, pero {self.site_name} devolvio un error dentro del mismo iframe antes del resultado final.",
                 )
+            if (
+                reaction["signal"] != "success_text"
+                and (self._iframe_retirado(root) or self._iframe_retirado(iframe_root))
+                and self._hay_exito_nuevo_en_pagina(page)
+            ):
+                reaction = {**reaction, "signal": "success_text"}
             if reaction["signal"] == "success_text":
                 self._record_engine_resolution(
                     session,
@@ -2832,6 +2730,29 @@ class SitioDeBloques(BaseSite):
             "El bloque PUEDE haberse tomado: revisalo en el sitio antes de reintentar.",
             final_status="unconfirmed",
         )
+
+    def _iframe_retirado(self, root: Page | Frame | Locator) -> bool:
+        return callable(getattr(root, "is_detached", None)) and not self._context_is_live(root)
+
+    def _marcadores_de_exito_en_pagina(self, page: Page) -> set[str] | None:
+        """Marcadores de exito presentes en la pagina principal; None si no se lee.
+
+        Solo frases: una palabra suelta ("completado") sale tambien en el
+        historial del panel y no confirma nada.
+        """
+
+        text = self._normalized_root_text(page)
+        if not text:
+            return None
+        markers = (self._normalize_text(marker) for marker in self._selectors.final_success_texts)
+        return {marker for marker in markers if " " in marker and marker in text}
+
+    def _hay_exito_nuevo_en_pagina(self, page: Page) -> bool:
+        previos = self._exitos_previos_en_pagina
+        if previos is None:
+            return False
+        actuales = self._marcadores_de_exito_en_pagina(page)
+        return actuales is not None and bool(actuales - previos)
 
     def _collect_final_iframe_state(
         self,
@@ -2922,9 +2843,10 @@ class SitioDeBloques(BaseSite):
                 continue
         return None
 
-    def _find_photo_input(self, root: Page | Frame | Locator, *, timeout_ms: int) -> Locator | None:
+    def _find_photo_input(self, root: Page | Frame | Locator, *, timeout_ms: int, en_cada_vuelta: Callable[[], None] | None = None) -> Locator | None:
         deadline = monotonic() + (timeout_ms / 1000)
         while monotonic() < deadline:
+            self._raise_if_cancelled()
             for selector in self._selectors.photo_inputs:
                 locator = root.locator(selector).first
                 try:
@@ -2932,6 +2854,8 @@ class SitioDeBloques(BaseSite):
                     return locator
                 except Exception:
                     continue
+            if en_cada_vuelta is not None:
+                en_cada_vuelta()
             self._wait_interval(root, self._POLL_MS)
         return None
 
@@ -2981,6 +2905,14 @@ class SitioDeBloques(BaseSite):
             return
         except Exception:
             pass
+        # Un aviso del sitio (dialogo con fondo gris) se cierra, no se aparta:
+        # ocultarlo lo dejaba abierto y la pagina ignoraba el click.
+        if self._cerrar_dialogos_ajenos(locator, momento=phase):
+            try:
+                locator.click(timeout=1_500)
+                return
+            except Exception:
+                pass
         # Antes de forzar nada: mirar si hay algo encima y apartarlo. Forzar
         # con un estorbo delante no es "insistir mas", es pulsar OTRA COSA.
         estorbo = self._apartar_lo_que_tape(locator)
@@ -3057,6 +2989,11 @@ class SitioDeBloques(BaseSite):
                     return context
                 if self._find_fast_text_button(context, labels) is not None:
                     return context
+                # El dialogo del propietario se abre con "Enviar enlace al
+                # dueno" desplegado: sin "Continuar con selfie" ni input. Se
+                # reconoce por su titulo para no quedarse esperando delante.
+                if self._has_any_text_now(context, self._titulos_del_propietario()):
+                    return context
             if self._has_photo_input_now(candidate):
                 return candidate
             if self._find_fast_text_button(candidate, labels) is not None:
@@ -3071,6 +3008,10 @@ class SitioDeBloques(BaseSite):
             contexts.extend(dialogs.nth(index) for index in range(count - 1, -1, -1))
         except Exception:
             pass
+        if isinstance(root, Locator):
+            # Dentro de un elemento no hay ningun <body>: buscarlo no encuentra
+            # nada y cuesta 400 ms de espera en cada vuelta.
+            return contexts
         try:
             body = root.locator("body").first
             contexts.append(body)
@@ -3145,8 +3086,29 @@ class SitioDeBloques(BaseSite):
 
 
 
-    def _require_photo_input(self, root: Page | Frame | Locator, *, timeout_ms: int) -> Locator:
-        file_input = self._find_photo_input(root, timeout_ms=min(timeout_ms, 4_000))
+    def _require_photo_input(self, root: Page | Frame | Locator, *, timeout_ms: int, page: Page | None = None) -> Locator:
+        lecturas_sin_bloque = 0
+        main_page = page or (root.page if isinstance(root, Locator) else None)
+
+        def cortar_si_no_hay_bloque() -> None:
+            nonlocal lecturas_sin_bloque
+            hay_aviso = self._has_any_text_now(root, self._selectors.no_block_texts) or (
+                main_page is not None and self._has_any_text_now(main_page, self._selectors.no_block_texts)
+            )
+            lecturas_sin_bloque = lecturas_sin_bloque + 1 if hay_aviso else 0
+            # Dos lecturas seguidas: un aviso de paso no corta la corrida.
+            if lecturas_sin_bloque >= 2:
+                raise ErrorDeFlujo(
+                    "block_check",
+                    f"No hay bloque disponible en {self.site_name} para la accion seleccionada.",
+                    final_status="no_block",
+                )
+
+        file_input = self._find_photo_input(
+            root,
+            timeout_ms=min(timeout_ms, self._PHOTO_INPUT_WAIT_MS),
+            en_cada_vuelta=cortar_si_no_hay_bloque,
+        )
         if file_input is None:
             raise ErrorDeFlujo("photo_upload", "No se encontro el input file real dentro del frame correcto.")
         return file_input
@@ -3549,62 +3511,6 @@ class SitioDeBloques(BaseSite):
         else:
             root.wait_for_timeout(milliseconds)
 
-
-    @staticmethod
-    def _use_extension_engine(local_config: LocalConfig, request: ProcessExecutionRequest) -> bool:
-        request_mode = (request.execution_mode or "").strip().lower()
-        config_mode = (local_config.flow_engine or "").strip().lower()
-        return local_config.enable_browser_extension and (request_mode == "extension" or config_mode == "extension")
-
-    @staticmethod
-    def _extension_state(session, page: Page, *, note: str) -> dict | None:
-        if session is None or not hasattr(session, "capture_extension_debug"):
-            return None
-        snapshot = session.capture_extension_debug(page=page, note=note)
-        if not snapshot:
-            return None
-        state = snapshot.get("state")
-        return state if isinstance(state, dict) else None
-
-    @staticmethod
-    def _extension_phase(state: dict | None) -> str:
-        if not isinstance(state, dict):
-            return "unknown"
-        phase = str(state.get("phase") or "unknown")
-        if phase != "unknown":
-            return phase
-        return str(state.get("lastValidPhase") or "unknown")
-
-    @staticmethod
-    def _extension_phase_rank(phase: str) -> int | None:
-        return {
-            "iframe_entry": 0,
-            "selfie_stage": 1,
-            "loading_after_continue": 2,
-            "block_read_ready": 3,
-            "final_submit_ready": 4,
-            "final_result_ready": 5,
-        }.get(phase)
-
-    @classmethod
-    def _extension_phase_is_at_least(cls, phase: str, expected_phase: str) -> bool:
-        phase_rank = cls._extension_phase_rank(phase)
-        expected_rank = cls._extension_phase_rank(expected_phase)
-        return phase_rank is not None and expected_rank is not None and phase_rank >= expected_rank
-
-    @classmethod
-    def _extension_phase_action(cls, phase: str) -> str:
-        if phase in {"iframe_entry", "selfie_stage", "return_to_selfie"}:
-            return "selfie"
-        if phase == "loading_after_continue":
-            return "loading"
-        if phase == "block_read_ready":
-            return "block"
-        if phase == "final_result_ready":
-            return "final"
-        if cls._extension_phase_is_at_least(phase, "final_submit_ready"):
-            return "block"
-        return "unknown"
 
     @staticmethod
     def _record_engine_resolution(session, state: dict | None, *, phase: str, source: str, note: str) -> None:

@@ -15,7 +15,6 @@ $SetupPath = Join-Path $ReleasesRoot "AutoHeLlegado_Setup_$Timestamp.exe"
 $UpdateZipPath = Join-Path $ReleasesRoot "AutoHeLlegado_Update_$Timestamp.zip"
 $EnvPath = Join-Path $ProjectRoot ".env"
 $EnvExamplePath = Join-Path $ProjectRoot ".env.example"
-$UpdaterConfigPath = Join-Path $ProjectRoot "updater\updater_config.json"
 
 function Get-PythonExe {
     $venvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
@@ -132,23 +131,6 @@ function Assert-InternalEnvExists {
     }
 }
 
-function Assert-UpdaterConfigIsUsable {
-    param([Parameter(Mandatory = $true)][string]$PathValue)
-
-    Assert-PathExists -PathValue $PathValue -Message "No se encontro updater\updater_config.json. Configura el updater antes de construir el instalador."
-    $config = Get-Content $PathValue -Raw | ConvertFrom-Json
-    $owner = [string]$config.owner
-    $repo = [string]$config.repo
-    $branch = [string]$config.branch
-
-    if ([string]::IsNullOrWhiteSpace($owner) -or [string]::IsNullOrWhiteSpace($repo) -or [string]::IsNullOrWhiteSpace($branch)) {
-        throw "updater\updater_config.json es invalido. owner, repo y branch son obligatorios."
-    }
-    if ($owner -eq "TU_USUARIO" -or $repo -eq "TU_REPO") {
-        throw "updater\updater_config.json contiene placeholders. Configura owner/repo reales antes de construir el instalador."
-    }
-}
-
 function Copy-DirectoryContents {
     param(
         [Parameter(Mandatory = $true)][string]$SourcePath,
@@ -158,31 +140,6 @@ function Copy-DirectoryContents {
     Assert-PathExists -PathValue $SourcePath -Message "No se encontro la carpeta requerida: $SourcePath"
     Remove-PathIfExists -PathValue $TargetPath
     Copy-Item -Path $SourcePath -Destination $TargetPath -Recurse -Force
-}
-
-function Copy-UpdaterFilesForInstaller {
-    $updaterSourceDir = Join-Path $ProjectRoot "updater"
-    $updaterTargetDir = Join-Path $DistAppRoot "updater"
-    Ensure-Directory -PathValue $updaterTargetDir
-
-    $updaterFiles = @(
-        "apply_update_helper.py",
-        "github_sync_updater.py",
-        "release_update_client.py",
-        "README.md",
-        "updater_config.example.json",
-        "updater_config.json",
-        "update_config.json",
-        "update_latest.example.json"
-    )
-
-    foreach ($fileName in $updaterFiles) {
-        $sourcePath = Join-Path $updaterSourceDir $fileName
-        Assert-PathExists -PathValue $sourcePath -Message "Falta updater\$fileName"
-        Copy-Item -Path $sourcePath -Destination (Join-Path $updaterTargetDir $fileName) -Force
-    }
-
-    Copy-DirectoryContents -SourcePath (Join-Path $updaterSourceDir "launchers") -TargetPath (Join-Path $updaterTargetDir "launchers")
 }
 
 function Initialize-InstallerRuntimeDirectories {
@@ -221,7 +178,6 @@ function New-UpdatePackageZip {
         "AutoHeLlegado.exe",
         "AutoHeLlegadoUploader.exe",
         "AutoHeLlegadoDebugInspector.exe",
-        "AutoHeLlegadoUpdateHelper.exe",
         ".env.example"
     )
     foreach ($fileName in $rootFiles) {
@@ -231,9 +187,7 @@ function New-UpdatePackageZip {
     }
 
     $directoriesToCopy = @(
-        "_internal",
-        "updater",
-        "browser_extension"
+        "_internal"
     )
     foreach ($directoryName in $directoriesToCopy) {
         Copy-DirectoryContents -SourcePath (Join-Path $DistAppRoot $directoryName) -TargetPath (Join-Path $StageRoot $directoryName)
@@ -261,7 +215,6 @@ try {
     Invoke-Step -Label "Validando precondiciones del instalador" -Script {
         Assert-InternalEnvExists
         Assert-PathExists -PathValue $EnvExamplePath -Message "No se encontro .env.example en la raiz del proyecto."
-        Assert-UpdaterConfigIsUsable -PathValue $UpdaterConfigPath
         Assert-PathExists -PathValue $InstallerScriptPath -Message "No se encontro packaging\windows\installer\auto_he_llegado.iss"
         Assert-PathExists -PathValue $DriveConfigScriptPath -Message "No se encontro stage_drive_config.py"
         Invoke-Python -Arguments @(
@@ -279,9 +232,6 @@ try {
         Invoke-Python -Arguments @("-m", "py_compile", "app_main.py")
         Invoke-Python -Arguments @("-m", "py_compile", "app_uploader.py")
         Invoke-Python -Arguments @("-m", "py_compile", "app_debug_inspector.py")
-        Invoke-Python -Arguments @("-m", "py_compile", "app_update_helper.py")
-        Invoke-Python -Arguments @("-m", "py_compile", "updater\apply_update_helper.py")
-        Invoke-Python -Arguments @("-m", "py_compile", "updater\release_update_client.py")
         Invoke-Python -Arguments @("-m", "py_compile", "ui\main_app\window.py")
     }
 
@@ -317,8 +267,6 @@ try {
     }
 
     Invoke-Step -Label "Preparando layout instalable" -Script {
-        Copy-UpdaterFilesForInstaller
-        Copy-DirectoryContents -SourcePath (Join-Path $ProjectRoot "browser_extension") -TargetPath (Join-Path $DistAppRoot "browser_extension")
         Invoke-Python -Arguments @(
             $DriveConfigScriptPath,
             "--source-env", $EnvPath,
@@ -349,10 +297,7 @@ try {
 
     Invoke-Step -Label "Validando artefactos finales" -Script {
         Assert-PathExists -PathValue (Join-Path $DistAppRoot "AutoHeLlegado.exe") -Message "Falta dist\AutoHeLlegado\AutoHeLlegado.exe"
-        Assert-PathExists -PathValue (Join-Path $DistAppRoot "AutoHeLlegadoUpdateHelper.exe") -Message "Falta dist\AutoHeLlegado\AutoHeLlegadoUpdateHelper.exe"
         Assert-PathExists -PathValue (Join-Path $DistAppRoot "_internal") -Message "Falta dist\AutoHeLlegado\_internal\"
-        Assert-PathExists -PathValue (Join-Path $DistAppRoot "updater") -Message "Falta dist\AutoHeLlegado\updater\"
-        Assert-PathExists -PathValue (Join-Path $DistAppRoot "browser_extension") -Message "Falta dist\AutoHeLlegado\browser_extension\"
         Assert-PathExists -PathValue (Join-Path $DistAppRoot "config") -Message "Falta la configuracion privada de Google Drive."
         Assert-PathExists -PathValue (Join-Path $DistAppRoot ".env") -Message "Falta dist\AutoHeLlegado\.env"
         Assert-PathExists -PathValue (Join-Path $DistAppRoot ".env.example") -Message "Falta dist\AutoHeLlegado\.env.example"

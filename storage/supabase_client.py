@@ -29,6 +29,9 @@ class SupabaseClientProvider:
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings or get_settings()
         self._client: Client | None = None
+        # Token que lleva puesto ESTE cliente. El token se renueva de forma
+        # global, pero cada proveedor conserva su propia cabecera.
+        self._applied_token: str | None = None
 
     @property
     def client(self) -> Client:
@@ -43,12 +46,15 @@ class SupabaseClientProvider:
 
         self._settings.require_supabase()
         try:
+            session = get_current_session()
             options = self._client_options_for_current_session()
-            return create_client(
+            client = create_client(
                 self._settings.supabase_url or "",
                 self._settings.supabase_key or "",
                 options,
             )
+            self._applied_token = (session.access_token or None) if session else None
+            return client
         except Exception as exc:
             raise SupabaseClientError(
                 "Failed to create the Supabase client: "
@@ -121,10 +127,13 @@ class SupabaseClientProvider:
 
     def execute_response(self, operation: Any) -> Any:
         self._ensure_session_fresh()
+        self._update_operation_auth(operation)
         try:
             return operation.execute()
         except Exception as exc:
             if self._is_jwt_expired_error(exc) and self._refresh_current_session():
+                # La operacion ya estaba construida con la cabecera caducada.
+                self._update_operation_auth(operation)
                 try:
                     return operation.execute()
                 except Exception as retry_exc:
@@ -186,6 +195,9 @@ class SupabaseClientProvider:
         current_session = get_current_session()
         if current_session is None or not current_session.access_token:
             return
+        if self._client is not None and current_session.access_token != self._applied_token:
+            # Otro proveedor renovo el token: este cliente sigue con el viejo.
+            self._apply_auth_header(current_session.access_token)
         expires_at = self._jwt_expires_at(current_session.access_token)
         if expires_at is None:
             return
@@ -195,6 +207,7 @@ class SupabaseClientProvider:
     def _apply_auth_header(self, access_token: str) -> None:
         if self._client is None:
             return
+        self._applied_token = access_token
         auth_header = f"Bearer {access_token}"
         with contextlib.suppress(Exception):
             self._client.options.headers["Authorization"] = auth_header
@@ -206,6 +219,24 @@ class SupabaseClientProvider:
             self._client._storage = None
         with contextlib.suppress(Exception):
             self._client._functions = None
+
+    @staticmethod
+    def _update_operation_auth(operation: Any) -> None:
+        """Pone el token vigente en una consulta de postgrest ya construida.
+
+        postgrest guarda las cabeceras en `operation.request.headers`. Si una
+        version deja de hacerlo no pasa nada: se ejecuta como venia, y tras
+        renovar el token el reintento de esa consulta fallaria igual que antes.
+        """
+
+        current_session = get_current_session()
+        if current_session is None or not current_session.access_token:
+            return
+        headers = getattr(getattr(operation, "request", None), "headers", None)
+        if headers is None:
+            return
+        with contextlib.suppress(Exception):
+            headers["Authorization"] = f"Bearer {current_session.access_token}"
 
     def upload_binary(
         self,
@@ -233,9 +264,15 @@ class SupabaseClientProvider:
                 f"({storage_path}): {self._describe_exception(exc)}"
             ) from exc
 
-    def remove_file(self, *, bucket_name: str, storage_path: str) -> None:
+    def remove_file(self, *, bucket_name: str, storage_path: str) -> list[str]:
+        """Borra un archivo y devuelve las rutas que Storage confirma borradas.
+
+        Sin permiso (RLS) Storage responde 200 con `[]`, sin error: quien llama
+        tiene que mirar la lista para saber si de verdad se borro.
+        """
+
         try:
-            self._run_storage_operation(
+            response = self._run_storage_operation(
                 lambda: self.client.storage.from_(bucket_name).remove([storage_path])
             )
         except Exception as exc:
@@ -243,13 +280,14 @@ class SupabaseClientProvider:
                 "Failed to remove file from Supabase Storage "
                 f"({storage_path}): {self._describe_exception(exc)}"
             ) from exc
+        return self._removed_paths(response)
 
-    def remove_files(self, *, bucket_name: str, storage_paths: list[str]) -> None:
+    def remove_files(self, *, bucket_name: str, storage_paths: list[str]) -> list[str]:
         normalized_paths = [str(path).strip().replace("\\", "/").lstrip("/") for path in storage_paths if str(path).strip()]
         if not normalized_paths:
-            return
+            return []
         try:
-            self._run_storage_operation(
+            response = self._run_storage_operation(
                 lambda: self.client.storage.from_(bucket_name).remove(normalized_paths)
             )
         except Exception as exc:
@@ -257,6 +295,15 @@ class SupabaseClientProvider:
                 "Failed to remove files from Supabase Storage "
                 f"({len(normalized_paths)} files): {self._describe_exception(exc)}"
             ) from exc
+        return self._removed_paths(response)
+
+    @staticmethod
+    def _removed_paths(response: Any) -> list[str]:
+        return [
+            str(item.get("name")).lstrip("/")
+            for item in (response or [])
+            if isinstance(item, dict) and item.get("name")
+        ]
 
     def move_file(
         self,

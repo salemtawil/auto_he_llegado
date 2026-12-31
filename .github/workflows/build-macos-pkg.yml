@@ -13,8 +13,8 @@ on:
     paths:
       - ".github/workflows/build-macos-pkg.yml"
       - "app_main.py"
+      - "assets/**"
       - "automation/**"
-      - "browser_extension/**"
       - "config/**"
       - "core/**"
       - "debug_tools/**"
@@ -23,7 +23,6 @@ on:
       - "services/**"
       - "storage/**"
       - "ui/**"
-      - "updater/**"
 
 permissions:
   contents: read

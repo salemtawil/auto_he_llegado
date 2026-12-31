@@ -37,19 +37,18 @@ class ProcessSlotPanel(ctk.CTkFrame):
         on_clear,
         on_export_state,
         on_open_diagnostics=None,
-        on_open_extensions=None,
         on_open_browser=None,
         on_owner_selfie_toggle=None,
         on_owner_selfie_select=None,
         on_owner_selfie_remove=None,
         on_debug_toggle=None,
+        compact: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(master, fg_color=CARD_ALT_BG, corner_radius=18, border_width=1, border_color=BORDER, **kwargs)
-        self._compact = False
+        self._compact = compact
         self._secondary_visual = False
         self._on_open_diagnostics = on_open_diagnostics
-        self._on_open_extensions = on_open_extensions
         self._on_open_browser = on_open_browser
         self._on_debug_toggle = on_debug_toggle
         self._debug_var = ctk.BooleanVar(value=False)
@@ -202,7 +201,6 @@ class ProcessSlotPanel(ctk.CTkFrame):
         self.secondary_actions = ctk.CTkFrame(self.form_panel, fg_color="transparent")
         self.secondary_actions.grid_columnconfigure(0, weight=1)
         self.secondary_actions.grid_columnconfigure(1, weight=1)
-        self.secondary_actions.grid_columnconfigure(2, weight=1)
         self.secondary_actions.grid(row=4, column=0, pady=(0, 0), sticky="ew")
 
         self.diagnostics_button = ctk.CTkButton(
@@ -218,19 +216,6 @@ class ProcessSlotPanel(ctk.CTkFrame):
         )
         self.diagnostics_button.grid(row=0, column=0, padx=(0, 6), sticky="ew")
 
-        self.open_extensions_button = ctk.CTkButton(
-            self.secondary_actions,
-            text="Ver extensión",
-            command=self._handle_open_extensions,
-            height=28,
-            corner_radius=10,
-            fg_color=NEUTRAL_BUTTON,
-            hover_color=NEUTRAL_BUTTON_HOVER,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=10, weight="bold"),
-        )
-        self.open_extensions_button.grid(row=0, column=1, padx=(0, 6), sticky="ew")
-
         self.open_browser_button = ctk.CTkButton(
             self.secondary_actions,
             text="Abrir navegador",
@@ -242,7 +227,7 @@ class ProcessSlotPanel(ctk.CTkFrame):
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(size=10, weight="bold"),
         )
-        self.open_browser_button.grid(row=0, column=2, sticky="ew")
+        self.open_browser_button.grid(row=0, column=1, sticky="ew")
 
         self.result_wrap = ctk.CTkFrame(self, fg_color="transparent")
         self.result_wrap.grid_columnconfigure(0, weight=1)
@@ -278,14 +263,30 @@ class ProcessSlotPanel(ctk.CTkFrame):
                 hover_color=ACCENT_HOVER,
             )
 
+    _run_locked = False
+
+    def set_run_locked(self, locked: bool) -> None:
+        """Apaga lo que borraria datos que la corrida en marcha esta usando."""
+
+        if bool(locked) == self._run_locked:
+            return
+        self._run_locked = bool(locked)
+        self.clear_button.configure(state="disabled" if self._run_locked else "normal")
+        self.form_panel.set_run_locked(self._run_locked)
+
     def run_button_mode(self) -> str:
         return getattr(self, "_run_button_mode", "start")
 
     def set_compact_layout(self, compact: bool) -> None:
+        # Reestilar una tarjeta son decenas de repintados: solo si cambia algo.
+        if compact == self._compact:
+            return
         self._compact = compact
         self._apply_visual_layout()
 
     def set_secondary_visual(self, secondary: bool) -> None:
+        if secondary == self._secondary_visual:
+            return
         self._secondary_visual = secondary
         self._apply_visual_layout()
 
@@ -401,10 +402,6 @@ class ProcessSlotPanel(ctk.CTkFrame):
     def _handle_open_diagnostics(self) -> None:
         if self._on_open_diagnostics is not None:
             self._on_open_diagnostics()
-
-    def _handle_open_extensions(self) -> None:
-        if self._on_open_extensions is not None:
-            self._on_open_extensions()
 
     def _handle_open_browser(self) -> None:
         if self._on_open_browser is not None:

@@ -185,7 +185,8 @@ def test_la_espera_de_foto_en_v2_tiene_tope() -> None:
     """La v1 hacia ready_event.wait() SIN timeout: cuelgue permanente."""
 
     fuente_v1 = inspect.getsource(ParipeSite._await_background_photo)
-    assert "ready_event.wait()" in fuente_v1, "la v1 sigue sin tope, como estaba"
+    assert "ready_event.wait()" not in fuente_v1
+    assert "timeout=" in fuente_v1
 
     fuente_v2 = _codigo(ParipeSiteV2._await_background_photo)
     assert "timeout=" in fuente_v2
@@ -218,28 +219,6 @@ def test_la_espera_de_foto_en_v2_no_se_cuelga_de_verdad() -> None:
 
 
 
-def test_el_diagnostico_de_extension_solo_corre_si_hay_extension() -> None:
-    """Recorre todos los frames 3 veces y se llamaba ~10 veces por corrida."""
-
-    sitio = ParipeSiteV2()
-    llamadas: list[str] = []
-
-    sin_extension = SimpleNamespace(
-        extension_enabled=False,
-        capture_extension_debug=lambda **_k: llamadas.append("capturado"),
-    )
-    assert sitio._capture_extension_debug_if_useful(sin_extension) is None  # noqa: SLF001
-    assert llamadas == [], "con motor tradicional no debe capturar nada"
-
-    con_extension = SimpleNamespace(
-        extension_enabled=True,
-        capture_extension_debug=lambda **_k: "payload",
-    )
-    assert sitio._capture_extension_debug_if_useful(con_extension) == "payload"  # noqa: SLF001
-
-    assert sitio._capture_extension_debug_if_useful(None) is None  # noqa: SLF001
-
-
 # ---------------------------------------------------------------------------
 # El agrupado de logs: solo v2
 # ---------------------------------------------------------------------------
@@ -268,71 +247,6 @@ _V1_SITIOS = ("paripe_site.py", "sitio_de_bloques.py")
 
 def _fuente_v1(nombre: str) -> str:
     return (RAIZ / "automation" / nombre).read_text(encoding="utf-8")
-
-
-def test_el_diagnostico_de_extension_pasa_por_la_costura() -> None:
-    """Si el flujo llamara a session.capture_extension_debug directo, la v2 no
-    se enteraria: el metodo del mixin seria codigo muerto."""
-
-    for nombre in _V1_SITIOS:
-        fuente = _fuente_v1(nombre)
-        sueltas = fuente.count('session.capture_extension_debug(page=page, note="')
-        assert sueltas == 0, f"{nombre}: quedan llamadas que la v2 no puede interceptar"
-        assert fuente.count("self._capture_extension_debug_if_useful(session,") >= 7, nombre
-
-    # El de _extension_state se queda directo a proposito: sus llamadas ya
-    # estan dentro de `if extension_assisted:`.
-    for nombre in _V1_SITIOS:
-        assert "snapshot = session.capture_extension_debug(" in _fuente_v1(nombre), nombre
-
-
-def test_la_costura_base_no_captura_si_no_hay_extension() -> None:
-    """El corte vive ahora en BaseSite, no solo en el mixin de la v2.
-
-    Antes esta prueba exigia lo contrario -que la v1 llamara igual que
-    siempre-, porque el corte solo lo tenia AutomationV2Mixin. Pero
-    DEFAULT_AUTOMATION_VERSION es "v1": con el motor tradicional se pagaban
-    cuatro recorridos de todos los frames y tres copias profundas, 7-8 veces
-    por corrida, para una funcionalidad muerta. El corte se subio a BaseSite.
-    """
-
-    recibido: list[dict] = []
-    sesion = SimpleNamespace(
-        extension_enabled=False,
-        capture_extension_debug=lambda **kw: recibido.append(kw) or "snapshot",
-    )
-
-    assert ParipeSite()._capture_extension_debug_if_useful(  # noqa: SLF001
-        sesion, page="PAGE", note="login_page_opened"
-    ) is None
-    assert recibido == [], "sin extension no debe recorrerse ni un frame"
-
-
-def test_la_costura_base_si_captura_cuando_hay_extension() -> None:
-    recibido: list[dict] = []
-    sesion = SimpleNamespace(
-        extension_enabled=True,
-        capture_extension_debug=lambda **kw: recibido.append(kw) or "snapshot",
-    )
-
-    assert ParipeSite()._capture_extension_debug_if_useful(  # noqa: SLF001
-        sesion, page="PAGE", note="login_page_opened"
-    ) == "snapshot"
-    assert recibido == [{"page": "PAGE", "note": "login_page_opened"}]
-
-
-def test_la_costura_base_propaga_los_errores() -> None:
-    """La v1 no traga excepciones hoy; la costura tampoco debe tragarlas."""
-
-    def explota(**_kwargs):
-        raise RuntimeError("boom")
-
-    sesion = SimpleNamespace(extension_enabled=True, capture_extension_debug=explota)
-
-    with pytest.raises(RuntimeError):
-        ParipeSite()._capture_extension_debug_if_useful(sesion, page=None, note="x")  # noqa: SLF001
-    with pytest.raises(RuntimeError):
-        ParipeSiteV2()._capture_extension_debug_if_useful(sesion, page=None, note="x")  # noqa: SLF001
 
 
 def test_las_esperas_de_paripe_salen_de_constantes_de_clase() -> None:

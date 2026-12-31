@@ -50,6 +50,7 @@ packages_to_collect = (
     "cv2",
     "numpy",
     "psutil",
+    "mediapipe",
     # Entrega de video a Drive (services/video_delivery_service.py).
     # build_installer_windows.ps1 ya verifica que estos imports funcionen en el
     # entorno de construccion, pero sin recolectarlos aqui el ejecutable puede
@@ -69,19 +70,14 @@ for package_name in packages_to_collect:
 if (PROJECT_ROOT / ".env.example").exists():
     datas.append((str(PROJECT_ROOT / ".env.example"), "."))
 
-datas += collect_tree(PROJECT_ROOT / "browser_extension", "browser_extension")
 datas += collect_tree(PROJECT_ROOT / "sql", "sql")
-datas += collect_tree(PROJECT_ROOT / "updater" / "launchers", "updater/launchers")
 
-updater_files = (
-    PROJECT_ROOT / "updater" / "github_sync_updater.py",
-    PROJECT_ROOT / "updater" / "apply_update_helper.py",
-    PROJECT_ROOT / "updater" / "README.md",
-    PROJECT_ROOT / "updater" / "updater_config.example.json",
-)
-for updater_file in updater_files:
-    if updater_file.exists():
-        datas.append((str(updater_file), "updater"))
+# Modelo del filtro de ojos cerrados (services/video_frame_extractor.py).
+datas.append((str(PROJECT_ROOT / "assets" / "models" / "face_landmarker.task"), "assets/models"))
+# Sonidos de exito: el predeterminado y, si existe, el personalizado (que
+# no esta en git: ver ui/shared/sonido.py).
+for sonido in sorted((PROJECT_ROOT / "assets" / "sounds").glob("*.wav")):
+    datas.append((str(sonido), "assets/sounds"))
 
 analysis_kwargs = dict(
     pathex=[str(PROJECT_ROOT)],
@@ -117,21 +113,17 @@ def build_executable(script_name: str, exe_name: str):
 a_main, exe_main = build_executable("app_main.py", "AutoHeLlegado")
 a_uploader, exe_uploader = build_executable("app_uploader.py", "AutoHeLlegadoUploader")
 a_debug, exe_debug = build_executable("app_debug_inspector.py", "AutoHeLlegadoDebugInspector")
-a_helper, exe_helper = build_executable("app_update_helper.py", "AutoHeLlegadoUpdateHelper")
 
 coll = COLLECT(
     exe_main,
     exe_uploader,
     exe_debug,
-    exe_helper,
     a_main.binaries,
     a_main.datas,
     a_uploader.binaries,
     a_uploader.datas,
     a_debug.binaries,
     a_debug.datas,
-    a_helper.binaries,
-    a_helper.datas,
     strip=False,
     upx=False,
     upx_exclude=[],

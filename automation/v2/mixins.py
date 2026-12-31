@@ -31,11 +31,3 @@ class AutomationV2Mixin:
 
         return type(self)(selectors=self._selectors)
 
-    # ------------------------------------------------------------------
-    # Diagnostico de extension
-    # ------------------------------------------------------------------
-
-    # El corte por `extension_enabled` que vivia aqui se subio a BaseSite: la
-    # v1 es la que corre de verdad y era justo la que no lo tenia. Mantener una
-    # copia aqui solo garantizaria que la proxima correccion se aplique a una
-    # de las dos.

@@ -12,6 +12,7 @@ from supabase import create_client
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CONFIRMATION = "DELETE_ORPHANS"
 ENV_FILE = PROJECT_ROOT / ".env"
 MAX_BATCH_SIZE = 1000
 
@@ -41,10 +42,12 @@ def _parse_args() -> argparse.Namespace:
         default=0.2,
         help="Seconds to wait between batches.",
     )
+    parser.add_argument("--apply", action="store_true", help="Actually delete Storage objects.")
+    parser.add_argument("--confirm", default="", help=f"Required with --apply: {CONFIRMATION}")
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="List the first batch without deleting anything.",
+        help="Kept for compatibility: dry run is already the default.",
     )
     return parser.parse_args()
 
@@ -68,6 +71,10 @@ def main() -> int:
     args = _parse_args()
     batch_size = max(1, min(int(args.batch_size), MAX_BATCH_SIZE))
     max_batches = max(1, int(args.max_batches))
+
+    if args.apply and args.confirm != CONFIRMATION:
+        print(f"ERROR: Para aplicar debes usar --confirm {CONFIRMATION}", file=sys.stderr)
+        return 2
 
     try:
         supabase_url = _require_env("SUPABASE_URL")
@@ -131,8 +138,8 @@ def main() -> int:
         for bucket_name, paths in sorted(paths_by_bucket.items()):
             print(f"  - {bucket_name}: {len(paths)} archivos")
 
-        if args.dry_run:
-            print("Dry-run activo: no se borro nada.")
+        if not args.apply:
+            print(f"No se borro nada. Para aplicar: --apply --confirm {CONFIRMATION}")
             break
 
         batch_deleted = 0

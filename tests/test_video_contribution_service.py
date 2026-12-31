@@ -34,8 +34,6 @@ def build_settings(tmp_path: Path) -> Settings:
         video_max_candidate_frames=300,
         video_jpeg_quality=88,
         video_submission_mode="frames",
-        use_chrome_profile_extension=False,
-        chrome_profile_dir=None,
         chrome_executable_path=None,
     )
 

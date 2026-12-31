@@ -26,6 +26,7 @@ packages_to_collect = (
     "pydantic_core",
     "cv2",
     "numpy",
+    "mediapipe",
 )
 
 for package_name in packages_to_collect:
@@ -36,7 +37,11 @@ for package_name in packages_to_collect:
 
 datas += [
     (str(project_root / ".env.example"), "."),
+    # Modelo del filtro de ojos cerrados.
+    (str(project_root / "assets" / "models" / "face_landmarker.task"), "assets/models"),
 ]
+# Sonidos de exito: el predeterminado y, si existe, el personalizado.
+datas += [(str(s), "assets/sounds") for s in sorted((project_root / "assets" / "sounds").glob("*.wav"))]
 
 analysis_kwargs = dict(
     pathex=[str(project_root)],

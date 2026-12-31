@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import customtkinter as ctk
 
+from ui.repintado import VentanaEmergente
 from ui.theme import (
     ERROR,
     ACCENT,
@@ -17,7 +18,7 @@ from ui.theme import (
 )
 
 
-class AgentNameDialog(ctk.CTkToplevel):
+class AgentNameDialog(VentanaEmergente):
     def __init__(self, master, *, current_value: str = "", on_submit=None, **kwargs) -> None:
         super().__init__(master, fg_color=APP_BG, **kwargs)
         self._on_submit = on_submit

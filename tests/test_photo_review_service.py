@@ -29,22 +29,52 @@ def build_settings(tmp_path: Path) -> Settings:
         video_frame_interval_seconds=0.0,
         video_max_candidate_frames=300,
         video_jpeg_quality=88,
-        use_chrome_profile_extension=False,
-        chrome_profile_dir=None,
         chrome_executable_path=None,
     )
+
+
+class RecordingUpdate:
+    """Un `update(...)` de postgrest con sus filtros."""
+
+    def __init__(self) -> None:
+        self.payload = None
+        self.filters: dict = {}
+
+    def update(self, payload):
+        self.payload = payload
+        return self
+
+    def eq(self, column, value):
+        self.filters[column] = value
+        return self
+
+    def in_(self, column, values):
+        self.filters[column] = list(values)
+        return self
 
 
 class StubClientProvider:
     def __init__(self) -> None:
         self.moves = []
         self.removes = []
+        self.updates: list[RecordingUpdate] = []
+        self.client = self
+
+    def table(self, _name):
+        return RecordingUpdate()
+
+    def execute(self, query):
+        self.updates.append(query)
+        ids = query.filters["id"]
+        ids = ids if isinstance(ids, list) else [ids]
+        return [{"id": i, **query.payload} for i in ids]
 
     def move_file(self, *, bucket_name: str, from_path: str, to_path: str) -> None:
         self.moves.append((bucket_name, from_path, to_path))
 
-    def remove_files(self, *, bucket_name: str, storage_paths: list[str]) -> None:
+    def remove_files(self, *, bucket_name: str, storage_paths: list[str]) -> list[str]:
         self.removes.append((bucket_name, tuple(storage_paths)))
+        return list(storage_paths)
 
 
 class StubPhotosRepository:
@@ -139,10 +169,8 @@ def test_approve_candidates_moves_storage_and_bulk_creates_photos(tmp_path, monk
         settings=build_settings(tmp_path),
     )
     candidates = [make_candidate("candidate-1"), make_candidate("candidate-2")]
-    upserts = []
     refreshed_batches = []
     monkeypatch.setattr(service, "_get_candidates_by_ids", lambda _ids: candidates)
-    monkeypatch.setattr(service, "_bulk_upsert_candidates", lambda payload: upserts.extend(payload) or candidates)
     monkeypatch.setattr(service, "_refresh_many_batch_counts", lambda batch_ids: refreshed_batches.extend(batch_ids))
 
     service.approve_candidates(
@@ -155,7 +183,13 @@ def test_approve_candidates_moves_storage_and_bulk_creates_photos(tmp_path, monk
     assert client_provider.moves[0][2].startswith("available/")
     assert len(repository.bulk_created) == 1
     assert [photo.status for photo in repository.bulk_created[0]] == [PhotoStatus.AVAILABLE, PhotoStatus.AVAILABLE]
-    assert [item["status"] for item in upserts] == ["approved", "approved"]
+    # UPDATE por id (approved_photo_id cambia), solo sobre las aun pendientes.
+    assert [u.filters["id"] for u in client_provider.updates] == ["candidate-1", "candidate-2"]
+    assert all(u.filters["status"] == "pending" for u in client_provider.updates)
+    assert [u.payload["status"] for u in client_provider.updates] == ["approved", "approved"]
+    assert [u.payload["approved_photo_id"] for u in client_provider.updates] == [
+        photo.id for photo in repository.bulk_created[0]
+    ]
     assert refreshed_batches == ["batch-1"]
 
 
@@ -167,10 +201,8 @@ def test_reject_candidates_removes_storage_in_bulk_and_updates_candidates(tmp_pa
         settings=build_settings(tmp_path),
     )
     candidates = [make_candidate("candidate-1"), make_candidate("candidate-2")]
-    upserts = []
     refreshed_batches = []
     monkeypatch.setattr(service, "_get_candidates_by_ids", lambda _ids: candidates)
-    monkeypatch.setattr(service, "_bulk_upsert_candidates", lambda payload: upserts.extend(payload) or candidates)
     monkeypatch.setattr(service, "_refresh_many_batch_counts", lambda batch_ids: refreshed_batches.extend(batch_ids))
 
     service.reject_candidates(
@@ -187,5 +219,6 @@ def test_reject_candidates_removes_storage_in_bulk_and_updates_candidates(tmp_pa
             ),
         )
     ]
-    assert [item["status"] for item in upserts] == ["deleted", "deleted"]
+    assert [u.filters["id"] for u in client_provider.updates] == [["candidate-1", "candidate-2"]]
+    assert client_provider.updates[0].payload["status"] == "deleted"
     assert refreshed_batches == ["batch-1"]

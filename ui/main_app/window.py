@@ -7,8 +7,6 @@ import os
 import platform
 import re
 import shutil
-import subprocess
-import sys
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -20,7 +18,7 @@ from uuid import uuid4
 import customtkinter as ctk
 
 from automation.browser_manager import BrowserManager
-from config.paths import DEFAULT_LOCAL_DATA_DIR, PROJECT_ROOT
+from config.paths import DEFAULT_LOCAL_DATA_DIR
 from config.settings import get_settings
 from core.models import (
     LastResultSnapshot,
@@ -38,29 +36,31 @@ from services.access_service import AccessService, AccessSnapshot
 from services.background_video_status import get_video_status, set_video_status
 from services.photo_pool_service import PhotoPoolService
 from services.process_service import ProcessService
-from services.video_contribution_service import VideoContributionProgress, VideoContributionService
-from updater.release_update_client import ReleaseUpdateError, prepare_release_update
-from updater.installed_revision import read_installed_revision
+from services.video_contribution_service import (
+    VideoContributionProgress,
+    VideoContributionService,
+    mensaje_de_video_procesado,
+)
 from ui.main_app.admin_dialogs import AdminPasswordDialog, AdminUploaderDialog
 from ui.main_app.agent_name_dialog import AgentNameDialog
 from ui.main_app.pool_badge import PoolBadge
 from ui.main_app.process_slot_panel import ProcessSlotPanel
 from ui.main_app.settings_dialog import SettingsDialog
 from ui.admin_auth import is_admin_password_valid
+from ui.repintado import pintar_barra_de_titulo, sin_repintar
 from ui.shared.dialogs import confirm_destructive_action
-from ui.shared.errors import safe_error_summary
+from ui.shared.errors import mensaje_de_error_de_video, safe_error_summary
 from ui.shared.plazos import DIAS_DE_AVISO, texto_de_plazo
+from ui.shared.sonido import clave_de_sonido, nombre_de_sonido, normalizar_volumen, sonar_exito
 from ui.theme import (
     SECONDARY_BUTTON,
     SECONDARY_BUTTON_HOVER,
     ACCENT,
-    ACCENT_SOFT,
     APP_BG,
     CARD_ALT_BG,
     ERROR,
     HEADER_BG,
     HEADER_BORDER,
-    NEUTRAL_BUTTON,
     NEUTRAL_BUTTON_HOVER,
     SUCCESS,
     TEXT_MUTED,
@@ -135,19 +135,29 @@ class MainAppWindow(ctk.CTk):
         self._pendientes_de_limpieza = 0
         self._process_access_block_reason = "Validando acceso por video..."
         self._video_upload_running = False
+        self._access_timer_id = None
+        self._access_failures = 0
+        self._access_checked_at = 0.0
+        self._access_notice = ""
+        self._access_is_temporary = False
 
         apply_theme_mode(self._current_config.theme_mode)
         self.title("Auto He Llegado")
-        self.geometry("1280x760")
+        ancho, alto = self._initial_window_size()
+        self.geometry(f"{ancho}x{alto}")
         # Minimo mas permisivo: el contenido ya no se recorta por debajo de el,
         # porque el area de procesos se desplaza cuando no cabe.
-        self.minsize(820, 560)
+        self.minsize(min(820, ancho), min(560, alto))
         self.configure(fg_color=APP_BG)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
         self._build_header()
         self._build_content()
+        # Antes de mostrarse: colocar los paneles con la ventana ya a la vista
+        # era pintarla dos veces.
+        self._apply_responsive_layout(ancho)
+        self._preparar_primera_colocacion(ancho)
         self._cleanup_owner_selfie_temp_files()
         self.bind("<Configure>", self._handle_window_resize)
         self.protocol("WM_DELETE_WINDOW", self._handle_app_close)
@@ -159,7 +169,39 @@ class MainAppWindow(ctk.CTk):
         # La purga de local_data va la ultima y en segundo plano: es I/O de
         # disco sobre miles de archivos y no debe competir con el arranque.
         self._safe_after(3000, self._start_local_data_cleanup)
-        self._safe_after(50, lambda: self._apply_responsive_layout(self.winfo_width()))
+
+    # Barra de titulo y bordes de Windows, que no cuentan en geometry().
+    _WINDOW_CHROME = (16, 40)
+
+    @staticmethod
+    def fit_window_size(area: tuple[int, int], scale: float) -> tuple[int, int]:
+        """1280x760 o lo que quepa en el area de trabajo (pixeles reales).
+
+        CustomTkinter multiplica lo que recibe geometry() por la escala, asi
+        que el resultado va en unidades sin escalar.
+        """
+
+        borde_ancho, borde_alto = MainAppWindow._WINDOW_CHROME
+        escala = scale if scale > 0 else 1.0
+        ancho = int((area[0] - borde_ancho * escala) / escala)
+        alto = int((area[1] - borde_alto * escala) / escala)
+        return min(1280, ancho), min(760, alto)
+
+    def _initial_window_size(self) -> tuple[int, int]:
+        try:
+            area = (self.winfo_screenwidth(), self.winfo_screenheight())
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+
+                rect = wintypes.RECT()
+                # SPI_GETWORKAREA: la pantalla sin la barra de tareas.
+                if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                    area = (rect.right - rect.left, rect.bottom - rect.top)
+            escala = float(ctk.ScalingTracker.get_window_scaling(self))
+            return self.fit_window_size(area, escala)
+        except Exception:  # noqa: BLE001 - nunca impedir que se abra
+            return 1280, 760
 
     def _build_header(self) -> None:
         self.header = ctk.CTkFrame(
@@ -226,7 +268,7 @@ class MainAppWindow(ctk.CTk):
 
         self.header_video_progress = ctk.CTkProgressBar(self.title_wrap, height=8, corner_radius=999)
         self._header_progress_indeterminate = False
-        self.header_video_progress.grid(row=3, column=0, pady=(4, 0), sticky="ew")
+        self.header_video_progress.grid(row=4, column=0, pady=(4, 0), sticky="ew")
         self.header_video_progress.set(0)
         self.header_video_progress.grid_remove()
 
@@ -243,7 +285,7 @@ class MainAppWindow(ctk.CTk):
             self.header_actions,
             icon="⟳",
             text="Refrescar",
-            command=self.refresh_pool_count,
+            command=self._handle_refresh_button,
         )
         self.refresh_button.grid(row=0, column=0, padx=(0, 6), sticky="nsew")
 
@@ -438,25 +480,35 @@ class MainAppWindow(ctk.CTk):
 
         self.main_column = self.slots_scroll
         self.main_column.grid_columnconfigure(0, weight=1)
+        # El contenido cambia de alto sin que cambie la ventana (mensajes,
+        # tarjetas apiladas): la barra se revisa tambien entonces.
+        self.main_column.bind("<Configure>", self._schedule_scrollbar_sync, add="+")
+        canvas = getattr(self.slots_scroll, "_parent_canvas", None)
+        if canvas is not None:
+            # Sin add: sustituye al ajuste de CustomTkinter, que recolocaba los
+            # paneles en cada paso del raton. Ahora se hace al soltar.
+            canvas.bind("<Configure>", self._programar_ajuste_al_tamano)
 
         # Cuatro paneles, en una rejilla de 2x2. Antes eran dos construcciones
         # escritas a mano y treinta y dos referencias literales a "slot_1" y
         # "slot_2" repartidas por el archivo: anadir uno era tocar todo eso.
         self._slots = {}
+        # Nacen ya con su tamano: reestilarlas despues era pintarlas dos veces.
+        apretadas = len(self._slots_visibles()) > 2
         for slot_id in self.SLOT_IDS:
             panel = ProcessSlotPanel(
                 self.main_column,
                 title=self.slot_title(slot_id),
                 on_start=lambda sid=slot_id: self._handle_run_button(sid),
                 on_clear=lambda sid=slot_id: self.clear_form(sid),
-                on_export_state=lambda sid=slot_id: self.export_extension_state(sid),
+                on_export_state=lambda sid=slot_id: self.export_process_state(sid),
                 on_open_diagnostics=self._open_diagnostics_panel,
-                on_open_extensions=lambda sid=slot_id: self.open_extension_test_browser(sid),
                 on_open_browser=lambda sid=slot_id: self.open_manual_browser(sid),
                 on_owner_selfie_toggle=lambda enabled, sid=slot_id: self._handle_owner_selfie_toggle(sid, enabled),
                 on_owner_selfie_select=lambda sid=slot_id: self._handle_owner_selfie_select(sid),
                 on_owner_selfie_remove=lambda sid=slot_id: self._handle_owner_selfie_remove(sid),
                 on_debug_toggle=lambda activo, sid=slot_id: self._handle_debug_toggle(sid, activo),
+                compact=apretadas,
             )
             self._slots[slot_id] = ProcessSlotRuntime(slot_id=slot_id, panel=panel)
 
@@ -577,11 +629,7 @@ class MainAppWindow(ctk.CTk):
                 progress_callback=self._apply_optional_video_progress,
             )
             photo_count = result.candidates_uploaded
-            message = (
-                f"Video procesado. {photo_count} fotos candidatas listas para revision."
-                if photo_count > 0
-                else "Video enviado a Drive. Admin notificado por Telegram."
-            )
+            message = mensaje_de_video_procesado(result)
             set_video_status(
                 phase="done",
                 message=message,
@@ -597,7 +645,7 @@ class MainAppWindow(ctk.CTk):
                 ),
             )
         except Exception as exc:
-            error_message = f"No se pudo enviar el video. Revisa tu conexión y vuelve a intentar. ({safe_error_summary(exc, context='envio de video')})"
+            error_message = mensaje_de_error_de_video(exc)
             set_video_status(
                 phase="error",
                 message=error_message,
@@ -635,6 +683,8 @@ class MainAppWindow(ctk.CTk):
     def _grant_temporary_video_access(self, session, *, reason: str) -> None:
         if self._is_closing or session.is_admin:
             return
+        self._access_is_temporary = True
+        self._access_checked_at = monotonic()
         self._access_snapshot = AccessSnapshot(
             can_use_app=True,
             needs_weekly_video=False,
@@ -660,7 +710,6 @@ class MainAppWindow(ctk.CTk):
             self,
             config=self._current_config,
             on_save=self.save_local_config,
-            on_launch_updater=self.request_external_update,
             on_reset_google=self.reiniciar_verificacion_de_google,
         )
         self._settings_dialog.focus()
@@ -697,232 +746,6 @@ class MainAppWindow(ctk.CTk):
             "No habia ninguna cuenta de Google guardada, asi que la proxima"
             " subida ya te la iba a pedir."
         )
-
-    def request_external_update(self) -> None:
-        error_message = self._validate_updater_ready()
-        if error_message:
-            messagebox.showerror("Actualizar app", error_message, parent=self)
-            return
-        with contextlib.suppress(Exception):
-            self._broadcast_status_message("Preparando actualizacion en segundo plano...", color=SUCCESS)
-        threading.Thread(target=self._request_external_update_worker, daemon=True).start()
-
-    def _request_external_update_worker(self) -> None:
-        try:
-            downloaded_update = self._download_update_package_from_github()
-        except ReleaseUpdateError as exc:
-            self._safe_after(0, lambda error=exc: messagebox.showerror("Actualizar app", str(error), parent=self))
-            return
-        if downloaded_update is None:
-            self._safe_after(
-                0,
-                lambda: messagebox.showinfo(
-                    "Actualizar app",
-                    "Ya tienes la ultima version instalada.",
-                    parent=self,
-                ),
-            )
-            return
-        self._safe_after(0, lambda current=downloaded_update: self._finish_external_update_request(current))
-
-    def _finish_external_update_request(self, downloaded_update) -> None:
-        if self._is_closing:
-            return
-        if not self._launch_integrated_updater(
-            downloaded_update.path,
-            revision=downloaded_update.asset.revision,
-        ):
-            return
-
-        with contextlib.suppress(Exception):
-            self._broadcast_status_message(
-                f"Actualizando a {downloaded_update.asset.revision}, la app se reiniciara.",
-                color=SUCCESS,
-            )
-        self._handle_app_close(confirm=False)
-
-    def _validate_updater_ready(self) -> str | None:
-        if self._active_process_count() > 0:
-            return "Hay procesos activos. Espera a que terminen o cancelalos antes de actualizar."
-
-        helper_source = self._resolve_update_helper_source()
-        updater_config = self._resolve_updater_config_path()
-        update_config = self._resolve_release_update_config_path()
-
-        if helper_source is None:
-            return "No se encontro el helper de actualizacion."
-        if not updater_config.is_file():
-            return "No se encontro updater/updater_config.json. Configura el updater antes de actualizar."
-        if not self._is_updater_config_valid(updater_config):
-            return "El updater_config.json no esta configurado con owner/repo reales."
-        if not update_config.is_file():
-            return "No se encontro updater/update_config.json. Configura la URL de actualizacion de GitHub."
-        return None
-
-    @staticmethod
-    def _is_updater_config_valid(config_path: Path) -> bool:
-        try:
-            raw_config = json.loads(config_path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            return False
-        if not isinstance(raw_config, dict):
-            return False
-
-        owner = raw_config.get("owner")
-        repo = raw_config.get("repo")
-        branch = raw_config.get("branch")
-        invalid_values = {"", None, "TU_USUARIO", "TU_REPO"}
-
-        if owner in invalid_values or repo in invalid_values:
-            return False
-        if not isinstance(branch, str) or not branch.strip():
-            return False
-        return True
-
-    @staticmethod
-    def _resolve_updater_config_path() -> Path:
-        root_updater_dir = PROJECT_ROOT / "updater"
-        if (root_updater_dir / "updater_config.json").is_file():
-            return root_updater_dir / "updater_config.json"
-        internal_updater_dir = PROJECT_ROOT / "_internal" / "updater"
-        return internal_updater_dir / "updater_config.json"
-
-    @staticmethod
-    def _resolve_update_package_dir() -> Path:
-        return PROJECT_ROOT / "updates" / "staging" / "latest_build"
-
-    @staticmethod
-    def _resolve_release_update_config_path() -> Path:
-        root_update_config = PROJECT_ROOT / "updater" / "update_config.json"
-        if root_update_config.is_file():
-            return root_update_config
-        internal_update_config = PROJECT_ROOT / "_internal" / "updater" / "update_config.json"
-        return internal_update_config
-
-    @staticmethod
-    def _resolve_downloaded_update_dir() -> Path:
-        return PROJECT_ROOT / "updates" / "staging" / "downloaded"
-
-    @staticmethod
-    def _resolve_update_helper_source() -> Path | None:
-        root_helper_exe = PROJECT_ROOT / "AutoHeLlegadoUpdateHelper.exe"
-        if root_helper_exe.is_file():
-            return root_helper_exe
-
-        root_helper_script = PROJECT_ROOT / "updater" / "apply_update_helper.py"
-        if root_helper_script.is_file():
-            return root_helper_script
-
-        internal_helper_script = PROJECT_ROOT / "_internal" / "updater" / "apply_update_helper.py"
-        if internal_helper_script.is_file():
-            return internal_helper_script
-
-        return None
-
-    @staticmethod
-    def _resolve_app_executable_path() -> Path:
-        if sys.platform == "darwin":
-            executable_path = Path(sys.executable).resolve()
-            for parent in (executable_path, *executable_path.parents):
-                if parent.suffix.lower() == ".app" and parent.is_dir():
-                    return parent
-            portable_app = PROJECT_ROOT / "AutoHeLlegado.app"
-            if portable_app.is_dir():
-                return portable_app
-
-        portable_exe = PROJECT_ROOT / "AutoHeLlegado.exe"
-        if portable_exe.is_file():
-            return portable_exe
-        return PROJECT_ROOT / "app_main.py"
-
-    @staticmethod
-    def _prepare_helper_runtime_copy(helper_source: Path) -> Path:
-        if helper_source.suffix.lower() == ".exe":
-            return helper_source
-
-        runtime_dir = PROJECT_ROOT / "updates" / "runtime_helper"
-        runtime_dir.mkdir(parents=True, exist_ok=True)
-        runtime_copy = runtime_dir / helper_source.name
-        shutil.copy2(helper_source, runtime_copy)
-        return runtime_copy
-
-    @staticmethod
-    def _resolve_helper_python_command() -> str:
-        if not getattr(sys, "frozen", False):
-            return sys.executable
-        if sys.platform == "darwin":
-            return "python3"
-        return "python"
-
-    def _download_update_package_from_github(self):
-        with contextlib.suppress(Exception):
-            self._broadcast_status_message("Buscando actualizacion en GitHub...", color=SUCCESS)
-        downloaded_update = prepare_release_update(
-            config_path=self._resolve_release_update_config_path(),
-            staging_dir=self._resolve_downloaded_update_dir(),
-            current_revision=read_installed_revision(PROJECT_ROOT),
-        )
-        if downloaded_update is None:
-            # Ya se esta en la ultima revision: ni descarga ni reinicio.
-            return None
-        with contextlib.suppress(Exception):
-            self._broadcast_status_message(
-                f"Actualizacion descargada: {downloaded_update.asset.revision}. Preparando reinicio...",
-                color=SUCCESS,
-            )
-        return downloaded_update
-
-    def _launch_integrated_updater(
-        self,
-        package_zip: Path | None = None,
-        *,
-        revision: str | None = None,
-    ) -> bool:
-        helper_source = self._resolve_update_helper_source()
-        if helper_source is None:
-            messagebox.showerror("Actualizar app", "No se encontro el helper de actualizacion.", parent=self)
-            return False
-
-        helper_runtime = self._prepare_helper_runtime_copy(helper_source)
-        package_zip = package_zip or (self._resolve_update_package_dir() / "update.zip")
-        app_exe = self._resolve_app_executable_path()
-        log_dir = PROJECT_ROOT / "updates" / "update_logs"
-
-        command = [
-            str(helper_runtime),
-            "--install-dir",
-            str(PROJECT_ROOT),
-            "--package-zip",
-            str(package_zip),
-            "--app-exe",
-            str(app_exe),
-            "--wait-pid",
-            str(os.getpid()),
-            "--restart",
-            "--log-dir",
-            str(log_dir),
-        ]
-        if revision:
-            # El helper la escribe SOLO si la actualizacion se aplica de verdad.
-            command.extend(["--revision", str(revision)])
-        if helper_runtime.suffix.lower() != ".exe":
-            command.insert(0, self._resolve_helper_python_command())
-
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        popen_kwargs: dict[str, object] = {"cwd": str(PROJECT_ROOT)}
-        if creationflags:
-            popen_kwargs["creationflags"] = creationflags
-
-        try:
-            subprocess.Popen(command, **popen_kwargs)
-        except Exception as exc:
-            messagebox.showerror(
-                "Actualizar app",
-                f"No se pudo iniciar el helper de actualización. Cierra la app y vuelve a intentarlo. ({safe_error_summary(exc, context='helper de actualizacion')})",
-                parent=self,
-            )
-            return False
-        return True
 
     def open_admin_access(self) -> None:
         if self._admin_uploader_dialog is not None and self._admin_uploader_dialog.winfo_exists():
@@ -976,6 +799,7 @@ class MainAppWindow(ctk.CTk):
             self,
             on_test_log=self.insert_test_log_from_admin,
             diagnostics_provider=self._build_admin_diagnostics_payload,
+            form_data_reader=self._read_slot_form_data,
             on_refresh_diagnostics=self.refresh_extension_status,
             on_export_debug=self._handle_admin_export_debug,
         )
@@ -996,6 +820,10 @@ class MainAppWindow(ctk.CTk):
         self._broadcast_status_message("Acceso Admin concedido. Modulo de carga abierto.", color=SUCCESS)
 
     def save_local_config(self, data: dict[str, str] | None = None) -> None:
+        error_de_campo = self._settings_field_error(data or {})
+        if error_de_campo:
+            self._show_settings_error(error_de_campo)
+            return
         try:
             config = self._extract_local_config(data)
             self._persist_local_config(config)
@@ -1007,7 +835,35 @@ class MainAppWindow(ctk.CTk):
                 color=SUCCESS,
             )
         except Exception as exc:
-            self._broadcast_status_message(f"No se pudo guardar la configuración local. Revisa los permisos de la carpeta de datos y vuelve a intentar. ({safe_error_summary(exc, context='guardar configuracion local')})", color=ERROR)
+            mensaje = f"No se pudo guardar la configuración local. Revisa los permisos de la carpeta de datos y vuelve a intentar. ({safe_error_summary(exc, context='guardar configuracion local')})"
+            self._show_settings_error(mensaje)
+            self._broadcast_status_message(mensaje, color=ERROR)
+
+    def _show_settings_error(self, message: str) -> None:
+        dialogo = self._settings_dialog
+        if dialogo is not None and dialogo.winfo_exists():
+            dialogo.set_error(message)
+        else:
+            self._broadcast_status_message(message, color=ERROR)
+
+    def _settings_field_error(self, data: dict[str, str]) -> str:
+        """Primer campo de Ajustes que no se puede guardar, o cadena vacia."""
+
+        if not str(data.get("agent_name", "")).strip():
+            return "Nombre del agente: no puede quedar vacío."
+        for clave, etiqueta in (
+            ("page_timeout_seconds", "Timeout general de página y espera de bloque"),
+            ("action_timeout_seconds", "Timeout general de acciones"),
+        ):
+            try:
+                validate_positive_int(int(data[clave]), clave)
+            except (KeyError, TypeError, ValueError):
+                return f"{etiqueta}: escribe un número entero de segundos mayor que 0."
+        try:
+            self._parse_selfie_retry_limit(data["max_selfie_retries"])
+        except (KeyError, TypeError, ValueError):
+            return "Máximo de reintentos de selfie: escribe un número (0 o -1 para ilimitado)."
+        return ""
 
     def close_all_browsers(self) -> None:
         """Libera ahora todos los navegadores abiertos por la app.
@@ -1060,7 +916,8 @@ class MainAppWindow(ctk.CTk):
             # Al momento, no al reiniciar: el agente acaba de elegirlo.
             with contextlib.suppress(Exception):
                 self._layout_slots(self._layout_mode or "wide")
-        apply_theme_mode(self._current_config.theme_mode)
+        with sin_repintar(self):
+            apply_theme_mode(self._current_config.theme_mode)
         self.refresh_extension_status()
         if previous_theme_mode != self._current_config.theme_mode:
             self._refresh_theme_widgets()
@@ -1069,13 +926,14 @@ class MainAppWindow(ctk.CTk):
         self._refresh_header_summary()
 
     def _persist_theme_mode_only(self, theme_mode: str) -> None:
-        normalized = apply_theme_mode(theme_mode)
         previous_theme_mode = self._current_config.theme_mode
-        updated_config = self._current_config.model_copy(update={"theme_mode": normalized})
-        self._current_config = updated_config
-        self._sync_theme_toggle_button()
-        if previous_theme_mode != normalized:
-            self._refresh_theme_widgets()
+        with sin_repintar(self):
+            normalized = apply_theme_mode(theme_mode)
+            updated_config = self._current_config.model_copy(update={"theme_mode": normalized})
+            self._current_config = updated_config
+            self._sync_theme_toggle_button()
+            if previous_theme_mode != normalized:
+                self._refresh_theme_widgets()
         self._current_config = self._config_service.save(updated_config)
         self._sync_theme_toggle_button()
 
@@ -1114,8 +972,8 @@ class MainAppWindow(ctk.CTk):
         self._persist_local_config(updated)
 
     def _refresh_theme_widgets(self) -> None:
-        self.configure(fg_color=APP_BG)
-        self._refresh_widget_tree(self)
+        # apply_theme_mode ya repinta todos los widgets de CustomTkinter.
+        # Reconfigurarlos despues uno a uno congelaba la ventana varios segundos.
         self.update_idletasks()
 
     def _sync_theme_toggle_button(self) -> None:
@@ -1133,10 +991,63 @@ class MainAppWindow(ctk.CTk):
     def _handle_window_resize(self, event) -> None:
         if event.widget is not self:
             return
-        self._apply_responsive_layout(event.width)
-        self._apply_header_width(event.width)
-        self._apply_slot_widths()
-        self._sync_slots_scrollbar()
+        # Mover la ventana tambien avisa: solo importa si cambia el tamano.
+        tamano = (event.width, event.height)
+        if tamano != self._ultimo_tamano:
+            self._ultimo_tamano = tamano
+            self._programar_ajuste_al_tamano()
+
+    _ultimo_tamano = (0, 0)
+    _ajuste_pendiente = None
+    _AJUSTE_TRAS_MS = 90
+
+    def _programar_ajuste_al_tamano(self, _event=None) -> None:
+        if self._is_closing:
+            return
+        if self._ajuste_pendiente is not None:
+            with contextlib.suppress(Exception):
+                self.after_cancel(self._ajuste_pendiente)
+        self._ajuste_pendiente = self.after(self._AJUSTE_TRAS_MS, self._ajustar_al_tamano)
+
+    def _ajustar_al_tamano(self) -> None:
+        """Adapta el contenido al tamano actual, de una vez."""
+
+        self._ajuste_pendiente = None
+        if self._is_closing:
+            return
+        with sin_repintar(self):
+            self.slots_scroll._fit_frame_dimensions_to_canvas(None)  # noqa: SLF001
+            self._apply_header_width(self.winfo_width())
+            self._apply_slot_widths()
+            self._sync_slots_scrollbar()
+
+    def _preparar_primera_colocacion(self, ancho: int) -> None:
+        """Da a los paneles su ancho final antes de mostrarse.
+
+        Sin esto se colocaban tres veces al abrir: con su ancho natural, con la
+        barra de desplazamiento y sin ella.
+        """
+
+        with contextlib.suppress(Exception):
+            scroll = self.slots_scroll
+            escala = float(ctk.ScalingTracker.get_window_scaling(self))
+            # 20: el margen lateral de `content`. El ajuste al tamano real lo
+            # corrige despues si difiere.
+            scroll._parent_canvas.itemconfigure(  # noqa: SLF001
+                scroll._create_window_id, width=round((ancho - 20) * escala)  # noqa: SLF001
+            )
+            scroll._scrollbar.grid_remove()  # noqa: SLF001
+
+    def deiconify(self) -> None:
+        super().deiconify()
+        with sin_repintar(self):
+            if self.__dict__.get("slots_scroll") is not None:
+                self._sync_slots_scrollbar()
+
+    def _windows_set_titlebar_color(self, color_mode: str) -> None:
+        if self._window_exists and pintar_barra_de_titulo(self, oscura=color_mode.lower() == "dark"):
+            return
+        super()._windows_set_titlebar_color(color_mode)
 
     def _apply_responsive_layout(self, width: int) -> None:
         mode = "fixed"
@@ -1178,6 +1089,13 @@ class MainAppWindow(ctk.CTk):
         # Con mas de dos tarjetas van en rejilla y cada una ocupa media
         # ventana: ahi tienen que ir apretadas o no caben las dos filas.
         apretadas = len(visibles) > 2
+        # Se llama al empezar y al terminar cada corrida. Si no cambia nada no
+        # se recoloca: descolocar y volver a colocar congela la interfaz.
+        disposicion = (visibles, apretadas, mode)
+        if disposicion == self.__dict__.get("_slots_layout_signature"):
+            self._sync_primary_slot_refs()
+            self._refresh_header_summary()
+            return
         for slot in self._slots.values():
             slot.panel.grid_forget()
             slot.panel.set_secondary_visual(False)
@@ -1220,6 +1138,7 @@ class MainAppWindow(ctk.CTk):
                 sticky="ew",
             )
 
+        self._slots_layout_signature = disposicion
         self._refresh_header_summary()
         self._safe_after(0, self._apply_slot_widths)
         self._safe_after(0, self._sync_slots_scrollbar)
@@ -1314,14 +1233,36 @@ class MainAppWindow(ctk.CTk):
         try:
             scroll.update_idletasks()
             needed = self.main_column.winfo_reqheight()
-            available = scroll.winfo_height()
-            scrollbar = scroll._scrollbar  # noqa: SLF001 - CTkScrollableFrame no lo expone
+            # El hueco visible es el del lienzo. `scroll` ES el marco interior,
+            # que siempre mide lo mismo que su contenido.
+            canvas = scroll._parent_canvas  # noqa: SLF001 - CTkScrollableFrame no lo expone
+            available = canvas.winfo_height()
+            if available <= 1:
+                return
+            scrollbar = scroll._scrollbar  # noqa: SLF001
+            # Entre `available` y `available + 2` se deja como esta, para que
+            # la barra no entre y salga en bucle.
             if needed > available + 2:
                 scrollbar.grid()
-            else:
+            elif needed <= available:
                 scrollbar.grid_remove()
+                canvas.yview_moveto(0)
         except Exception:  # noqa: BLE001 - nunca romper el redibujado por esto
             return
+
+    _scrollbar_sync_pending = False
+
+    def _schedule_scrollbar_sync(self, _event=None) -> None:
+        if self._scrollbar_sync_pending or self._is_closing:
+            return
+        self._scrollbar_sync_pending = True
+        self._safe_after(30, self._run_scrollbar_sync)
+
+    def _run_scrollbar_sync(self) -> None:
+        try:
+            self._sync_slots_scrollbar()
+        finally:
+            self._scrollbar_sync_pending = False
 
     def _sync_primary_slot_refs(self) -> None:
         primary_panel = (
@@ -1382,31 +1323,6 @@ class MainAppWindow(ctk.CTk):
         if cuantas <= 0:
             return ""
         return f"Limpieza: {cuantas:,} fotos".replace(",", ".")
-
-    def _refresh_widget_tree(self, widget) -> None:
-        theme_keys = (
-            "fg_color",
-            "bg_color",
-            "border_color",
-            "text_color",
-            "hover_color",
-            "button_color",
-            "button_hover_color",
-            "dropdown_fg_color",
-            "dropdown_hover_color",
-            "dropdown_text_color",
-        )
-        for key in theme_keys:
-            try:
-                current_value = widget.cget(key)
-            except Exception:
-                continue
-            try:
-                widget.configure(**{key: current_value})
-            except Exception:
-                continue
-        for child in widget.winfo_children():
-            self._refresh_widget_tree(child)
 
     def _get_slot(self, slot_id: str) -> ProcessSlotRuntime:
         return self._slots[slot_id]
@@ -1506,8 +1422,8 @@ class MainAppWindow(ctk.CTk):
             else:
                 color = ERROR if status.is_error else (SUCCESS if status.is_complete else TEXT_MUTED)
                 self.header_status_label.configure(text=status.message, text_color=color)
-                self.header_status_label.grid(row=2, column=0, pady=(2, 0), sticky="w")
-                self.header_video_progress.grid(row=3, column=0, pady=(4, 0), sticky="ew")
+                self.header_status_label.grid(row=3, column=0, pady=(2, 0), sticky="w")
+                self.header_video_progress.grid(row=4, column=0, pady=(4, 0), sticky="ew")
                 if status.total > 0:
                     self._set_header_progress_determinate(status.fraction)
                 elif status.is_running:
@@ -1535,17 +1451,76 @@ class MainAppWindow(ctk.CTk):
             self._safe_after(0, lambda: self._apply_pool_snapshot(snapshot))
         except Exception as exc:
             error_message = f"No se pudo consultar el pool de fotos. Revisa tu conexión y pulsa Refrescar. ({safe_error_summary(exc, context='contador del pool')})"
-            self._safe_after(0, lambda message=error_message: self._broadcast_status_message(message, color=ERROR))
+            self._safe_after(0, lambda message=error_message: self._apply_pool_error(message))
+
+    def _apply_pool_error(self, message: str) -> None:
+        self.pool_badge.set_error()
+        self._broadcast_status_message(message, color=ERROR)
 
     def _apply_pool_snapshot(self, snapshot) -> None:
         self.pool_badge.set_snapshot(snapshot)
         self._refresh_header_summary()
+
+    # Revalidacion del acceso por video con la app abierta (solo no-admins).
+    ACCESS_REVALIDATE_MS = 5 * 60 * 1000
+    ACCESS_FIRST_RETRY_MS = 30 * 1000
+    ACCESS_RETRY_MS = 60 * 1000
+
+    # Valores de clase: ver el comentario de `_close_prompt_open`.
+    _access_timer_id = None
+    _access_failures = 0
+    _access_checked_at = 0.0
+    _access_notice = ""
+    _access_is_temporary = False
+    _video_upload_running = False
+    _admin_uploader_dialog = None
+
+    def _handle_refresh_button(self) -> None:
+        self.refresh_pool_count()
+        self.refresh_process_access_state()
+
+    def _cancel_access_revalidation(self) -> None:
+        temporizador, self._access_timer_id = self._access_timer_id, None
+        if temporizador is not None:
+            with contextlib.suppress(Exception):
+                self.after_cancel(temporizador)
+
+    def _schedule_access_revalidation(self, delay_ms: int) -> None:
+        """Un unico temporizador: el anterior se cancela siempre."""
+
+        self._cancel_access_revalidation()
+        if self._is_closing:
+            return
+        try:
+            self._access_timer_id = self.after(delay_ms, self._run_access_revalidation)
+        except Exception:  # noqa: BLE001 - sin interfaz no hay temporizador
+            _LOGGER.debug("No se pudo programar la revalidacion del acceso.", exc_info=True)
+
+    def _run_access_revalidation(self) -> None:
+        self._access_timer_id = None
+        if self._is_closing:
+            return
+        if self._video_upload_running:
+            # Durante la subida manda el acceso temporal.
+            self._schedule_access_revalidation(self.ACCESS_RETRY_MS)
+            return
+        self.refresh_process_access_state()
+
+    def _has_current_access(self) -> bool:
+        snapshot = self._access_snapshot
+        if snapshot is None or not snapshot.can_use_app:
+            return False
+        restante = snapshot.tiempo_restante
+        if restante is None or not self._access_checked_at:
+            return True
+        return restante > timedelta(seconds=monotonic() - self._access_checked_at)
 
     def refresh_process_access_state(self) -> None:
         if self._is_closing:
             return
         session = self._auth_session or get_current_session()
         if session is None or session.is_admin:
+            self._cancel_access_revalidation()
             self._access_snapshot = None
             self._process_access_block_reason = ""
             self._aviso_de_video = ("", "")
@@ -1557,8 +1532,10 @@ class MainAppWindow(ctk.CTk):
                 self._pendientes_de_limpieza = 0
                 self._refresh_header_summary()
             return
-        self._process_access_block_reason = "Validando acceso por video..."
-        self._sync_run_button_state()
+        # Con un acceso vigente se consulta sin apagar el boton.
+        if not self._has_current_access():
+            self._process_access_block_reason = "Validando acceso por video..."
+            self._sync_run_button_state()
         threading.Thread(target=lambda: self._refresh_process_access_worker(session), daemon=True).start()
 
     def _refresh_process_access_worker(self, session) -> None:
@@ -1595,14 +1572,27 @@ class MainAppWindow(ctk.CTk):
         self._refresh_header_summary()
 
     def _apply_process_access_snapshot(self, snapshot: AccessSnapshot) -> None:
+        recuperado = self._access_failures > 0
+        self._access_failures = 0
+        self._schedule_access_revalidation(self.ACCESS_REVALIDATE_MS)
+        if self._video_upload_running and self._access_is_temporary and not snapshot.can_use_app:
+            # El video aun se esta subiendo: el servidor todavia no lo cuenta.
+            return
+        self._access_is_temporary = False
+        self._access_checked_at = monotonic()
         self._access_snapshot = snapshot
         self._process_access_block_reason = "" if snapshot.can_use_app else snapshot.reason
         self._aviso_de_video = self._texto_del_aviso_de_video(snapshot)
         self._pintar_aviso_de_video()
         self._refresh_header_summary()
         self._sync_run_button_state()
-        if not snapshot.can_use_app:
-            self._broadcast_status_message(snapshot.reason, color=WARNING)
+        aviso = "" if snapshot.can_use_app else snapshot.reason
+        anterior, self._access_notice = self._access_notice, aviso
+        # La revalidacion periodica no repite el mismo aviso cada pocos minutos.
+        if aviso and aviso != anterior:
+            self._broadcast_status_message(aviso, color=WARNING)
+        elif recuperado and not aviso:
+            self._broadcast_status_message("Acceso por video validado.", color=SUCCESS)
 
     @staticmethod
     def _texto_del_aviso_de_video(snapshot: AccessSnapshot) -> tuple[str, str]:
@@ -1645,13 +1635,23 @@ class MainAppWindow(ctk.CTk):
         self.video_badge.grid()
 
     def _apply_process_access_error(self, exc: Exception) -> None:
+        self._access_failures += 1
+        self._schedule_access_revalidation(
+            self.ACCESS_FIRST_RETRY_MS if self._access_failures == 1 else self.ACCESS_RETRY_MS
+        )
+        if self._has_current_access():
+            # Un fallo de red no quita un acceso que sigue vigente.
+            _LOGGER.warning("No se pudo revalidar el acceso: %s", safe_error_summary(exc, context="acceso por video"))
+            return
         self._access_snapshot = None
         self._aviso_de_video = ("", "")
         self._pintar_aviso_de_video()
         self._refresh_header_summary()
         self._process_access_block_reason = f"No se pudo validar el acceso por video. Revisa tu conexión y vuelve a intentar. ({safe_error_summary(exc, context='acceso por video')})"
         self._sync_run_button_state()
-        self._broadcast_status_message(self._process_access_block_reason, color=ERROR)
+        anterior, self._access_notice = self._access_notice, self._process_access_block_reason
+        if anterior != self._access_notice:
+            self._broadcast_status_message(self._process_access_block_reason, color=ERROR)
 
     def _process_access_allows_start(self) -> bool:
         session = self._auth_session or get_current_session()
@@ -1713,7 +1713,7 @@ class MainAppWindow(ctk.CTk):
             # a worker never answers -- and in that case the UI says so.
             daemon=True,
         )
-        BrowserManager.begin_new_run(flow_engine=self._current_config.flow_engine)
+        BrowserManager.begin_new_run()
         self._start_process_timer(slot_id, process_id)
         self.refresh_extension_status()
         self._set_slot_status(
@@ -1823,6 +1823,11 @@ class MainAppWindow(ctk.CTk):
             ),
             color=SUCCESS if result.success else ERROR,
         )
+        if result.success:
+            sonar_exito(
+                self._current_config.success_sound,
+                self._current_config.success_sound_volume,
+            )
         self._ofrecer_guardar_diagnostico(slot_id)
         self._refresh_admin_diagnostics_if_open()
         self.refresh_extension_status()
@@ -2140,6 +2145,10 @@ class MainAppWindow(ctk.CTk):
             and (self._access_snapshot is None or not self._access_snapshot.can_use_app)
         )
         for slot_id, slot in self._slots.items():
+            # La selfie del titular esta en uso mientras la corrida viva.
+            bloquear = getattr(slot.panel, "set_run_locked", None)
+            if callable(bloquear):
+                bloquear(slot.thread is not None)
             if slot.thread is not None:
                 # Mientras corre, el boton principal pasa a "Detener" y sigue
                 # activo: antes quedaba gris y no habia forma de parar nada.
@@ -2165,7 +2174,21 @@ class MainAppWindow(ctk.CTk):
             return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
         return f"{minutes:02d}:{seconds:02d}"
 
+    def _blocked_by_run(self, slot_id: str) -> bool:
+        """La corrida en marcha usa los datos del panel: no se tocan."""
+
+        if self._get_slot(slot_id).thread is None:
+            return False
+        self._set_slot_status(
+            slot_id,
+            "Hay un proceso en ejecucion en este panel. Espera a que termine o detenlo antes de cambiar sus datos.",
+            color=WARNING,
+        )
+        return True
+
     def clear_form(self, slot_id: str) -> None:
+        if self._blocked_by_run(slot_id):
+            return
         slot = self._get_slot(slot_id)
         self._clear_owner_selfie_state(slot_id, remove_file=True)
         slot.panel.form_panel.clear()
@@ -2229,6 +2252,8 @@ class MainAppWindow(ctk.CTk):
         form_panel.set_owner_selfie_state(enabled=enabled, path=str(current_path) if current_path else None)
 
     def _handle_owner_selfie_select(self, slot_id: str) -> None:
+        if self._blocked_by_run(slot_id):
+            return
         selected_path = filedialog.askopenfilename(
             parent=self,
             title="Seleccionar foto del titular",
@@ -2244,16 +2269,10 @@ class MainAppWindow(ctk.CTk):
             self._set_slot_status(slot_id, str(exc), color=ERROR)
 
     def _handle_owner_selfie_remove(self, slot_id: str) -> None:
+        if self._blocked_by_run(slot_id):
+            return
         self._clear_owner_selfie_state(slot_id, remove_file=True)
         self._set_slot_status(slot_id, "Foto del titular eliminada.", color=SUCCESS)
-
-    def open_extension_test_browser(self, slot_id: str) -> None:
-        if self._is_closing:
-            return
-        self._latest_debug_slot_id = slot_id
-        self._set_slot_status(slot_id, "Abriendo Google Chrome con la extension y navegando a chrome://extensions...")
-        thread = threading.Thread(target=self._open_extension_test_browser_worker, args=(slot_id,), daemon=True)
-        thread.start()
 
     def open_manual_browser(self, slot_id: str) -> None:
         if self._is_closing:
@@ -2273,64 +2292,7 @@ class MainAppWindow(ctk.CTk):
         )
         thread.start()
 
-    @staticmethod
-    def _session_is_usable_here(session) -> bool:
-        """Playwright's sync API may only be driven from the thread that created it.
-
-        The UI thread is never that thread (sessions are created on the run
-        worker), so a live capture from here used to be both a freeze and a
-        cross-thread Playwright call. When the session is not ours we fall back to
-        the snapshot the run itself captured.
-        """
-
-        checker = getattr(session, "is_owned_by_current_thread", None)
-        if not callable(checker):
-            return False
-        try:
-            return bool(checker())
-        except Exception:  # noqa: BLE001
-            return False
-
-    @staticmethod
-    def _last_known_frame_report(payload, *, error: str | None = None) -> dict:
-        report = {}
-        if isinstance(payload, dict):
-            report = dict(payload.get("frame_debug_report") or {})
-        if report:
-            return report
-        fallback: dict = {"total_frames": 0, "frames": []}
-        if error:
-            fallback["error"] = error
-        else:
-            fallback["note"] = (
-                "Sin captura en vivo: el navegador pertenece al hilo del proceso. "
-                "Se usa el ultimo estado capturado durante la corrida."
-            )
-        return fallback
-
-    def _collect_session_debug_payload(self, session) -> tuple[dict | None, str | None]:
-        """Extension debug for a session, never driving Playwright from the UI thread."""
-
-        if not self._session_is_usable_here(session):
-            payload = session.get_last_extension_debug() or BrowserManager.get_latest_extension_debug()
-            note = (
-                "Estado tomado del ultimo snapshot de la corrida: no se puede consultar "
-                "el navegador en vivo desde la interfaz (Playwright es de un solo hilo)."
-            )
-            if isinstance(payload, dict):
-                payload = {**payload, "live_capture": False, "live_capture_note": note}
-            return payload, None
-        try:
-            payload = (
-                session.capture_extension_debug(page=session.page, note="manual_process_export")
-                or session.get_last_extension_debug()
-            )
-            return payload, None
-        except Exception as exc:  # noqa: BLE001
-            fallback = session.get_last_extension_debug() or BrowserManager.get_latest_extension_debug()
-            return fallback, str(exc)
-
-    def export_extension_state(self, slot_id: str) -> None:
+    def export_process_state(self, slot_id: str) -> None:
         if self._is_closing:
             return
         slot = self._get_slot(slot_id)
@@ -2341,6 +2303,9 @@ class MainAppWindow(ctk.CTk):
             process_payload = self._process_service.get_process_debug_export(process_id, slot_id=slot_id)
         if not isinstance(process_payload, dict):
             process_payload = {}
+        if not process_payload:
+            self._set_slot_status(slot_id, "No hay estado del proceso para exportar. Ejecuta un proceso y vuelve a pulsar 'Exportar debug'.", color=ERROR)
+            return
         process_payload = {
             **process_payload,
             "process_id": process_payload.get("process_id") or process_id,
@@ -2348,39 +2313,7 @@ class MainAppWindow(ctk.CTk):
             "slot_id": process_payload.get("slot_id") or slot_id,
         }
         session = BrowserManager.get_latest_session() if slot_id == self._latest_debug_slot_id else None
-        payload = None
-        browser_export_warning = None
-        if session is not None:
-            payload, browser_export_warning = self._collect_session_debug_payload(session)
-        elif slot_id == self._latest_debug_slot_id:
-            payload = BrowserManager.get_latest_extension_debug()
-        else:
-            payload = {
-                "note": "Export parcial: BrowserManager latest_* solo refleja la sesion mas reciente.",
-                "slot_id": slot_id,
-            }
-        body_text = ""
-        current_url = ""
-        frames_payload: dict | list = []
-        if session is not None:
-            live = self._session_is_usable_here(session)
-            if live:
-                with contextlib.suppress(Exception):
-                    current_url = session.page.url
-                with contextlib.suppress(Exception):
-                    body_text = session.page.locator("body").first.inner_text(timeout=700).strip()
-                try:
-                    frames_payload = session.debug_list_all_frames(page=session.page)
-                except Exception as exc:
-                    if browser_export_warning is None:
-                        browser_export_warning = str(exc)
-                    frames_payload = self._last_known_frame_report(payload, error=str(exc))
-            else:
-                frames_payload = self._last_known_frame_report(payload)
-
-        if not payload and not process_payload:
-            self._set_slot_status(slot_id, "No hay estado del proceso para exportar. Ejecuta un proceso y vuelve a pulsar 'Exportar debug'.", color=ERROR)
-            return
+        phase_history = session.get_engine_phase_history() if session is not None else []
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         default_dir = DEFAULT_LOCAL_DATA_DIR / "debug"
@@ -2403,16 +2336,11 @@ class MainAppWindow(ctk.CTk):
             "processId": process_id,
             "flowEngine": self._current_config.flow_engine,
             "pageName": page_name,
-            "browser_state": payload,
-            "browser_export_warning": browser_export_warning,
-            "current_url": current_url,
-            "body_text": body_text,
-            "frames": frames_payload,
-            "phase_history": ((payload or {}).get("engine_phase_history") or []),
+            "phase_history": phase_history,
             "process_debug": process_payload,
-            "timeline": process_payload.get("timeline", []) if isinstance(process_payload, dict) else [],
-            "timing_summary": process_payload.get("timing_summary", {}) if isinstance(process_payload, dict) else {},
-            "last_final_button_candidate": process_payload.get("last_final_button_candidate", {}) if isinstance(process_payload, dict) else {},
+            "timeline": process_payload.get("timeline", []),
+            "timing_summary": process_payload.get("timing_summary", {}),
+            "last_final_button_candidate": process_payload.get("last_final_button_candidate", {}),
         }
         try:
             Path(target).write_text(json.dumps(export_payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -2424,7 +2352,7 @@ class MainAppWindow(ctk.CTk):
 
     def _handle_admin_export_debug(self, slot_name: str) -> None:
         slot_id = self.slot_id_por_titulo(slot_name)
-        self.export_extension_state(slot_id)
+        self.export_process_state(slot_id)
 
     def _refresh_admin_diagnostics_if_open(self) -> None:
         if self._admin_uploader_dialog is None or not self._admin_uploader_dialog.winfo_exists():
@@ -2432,13 +2360,27 @@ class MainAppWindow(ctk.CTk):
         with contextlib.suppress(Exception):
             self._admin_uploader_dialog.mark_diagnostics_stale()
 
-    def _build_admin_diagnostics_payload(self) -> dict[str, dict]:
+    def _read_slot_form_data(self) -> dict[str, dict]:
+        """Lee los formularios. Solo desde el hilo de la interfaz."""
+
+        return {
+            slot_id: dict(slot.panel.form_panel.get_form_data())
+            for slot_id, slot in self._slots.items()
+        }
+
+    def _build_admin_diagnostics_payload(self, form_data: dict[str, dict] | None = None) -> dict[str, dict]:
+        """Corre en un hilo aparte: los widgets llegan ya leidos en `form_data`."""
+
+        if form_data is None:
+            form_data = self._read_slot_form_data()
         payload: dict[str, dict] = {}
-        for slot_id, slot in self._slots.items():
-            payload[self.slot_title(slot_id)] = self._build_slot_diagnostic_snapshot(slot_id)
+        for slot_id in self._slots:
+            payload[self.slot_title(slot_id)] = self._build_slot_diagnostic_snapshot(
+                slot_id, form_data.get(slot_id) or {}
+            )
         return payload
 
-    def _build_slot_diagnostic_snapshot(self, slot_id: str) -> dict:
+    def _build_slot_diagnostic_snapshot(self, slot_id: str, form_data: dict) -> dict:
         slot = self._get_slot(slot_id)
         process_id = slot.process_id or slot.last_process_id
         process_debug = dict(slot.last_process_debug or {})
@@ -2449,30 +2391,11 @@ class MainAppWindow(ctk.CTk):
         process_debug = {
             **process_debug,
             "process_id": process_debug.get("process_id") or process_id,
-            "page_name": process_debug.get("page_name") or slot.panel.form_panel.get_form_data().get("page_name"),
+            "page_name": process_debug.get("page_name") or form_data.get("page_name"),
             "slot_id": process_debug.get("slot_id") or slot_id,
         }
         session = BrowserManager.get_latest_session() if slot_id == self._latest_debug_slot_id else None
-        latest_debug = BrowserManager.get_latest_extension_debug() or {}
-        session_debug = latest_debug
-        frames_payload: dict | list = []
-        browser_export_warning = None
         session_active = session is not None
-        if session is not None:
-            session_debug = session.get_last_extension_debug() or latest_debug
-            if self._session_is_usable_here(session):
-                try:
-                    frames_payload = session.debug_list_all_frames(page=session.page)
-                except Exception as exc:
-                    browser_export_warning = str(exc)
-                    frames_payload = self._last_known_frame_report(session_debug, error=str(exc))
-            else:
-                # Called from the Tk thread: the session belongs to the run worker.
-                frames_payload = self._last_known_frame_report(session_debug)
-        elif not latest_debug:
-            session_debug = {
-                "note": "Diagnostico limitado: BrowserManager latest_* solo refleja la sesion mas reciente.",
-            }
 
         result = slot.last_result
         elapsed_text = None
@@ -2488,17 +2411,13 @@ class MainAppWindow(ctk.CTk):
             "elapsed_text": elapsed_text,
             "status_summary": status_text,
             "flow_engine": self._current_config.flow_engine,
-            "extension_requested": self._current_config.flow_engine == "extension",
             "session_active": session_active,
-            "session_debug": session_debug,
-            "browser_export_warning": browser_export_warning,
             "process_debug": process_debug,
             "timeline": process_debug.get("timeline", []) if isinstance(process_debug, dict) else [],
             "timing_summary": process_debug.get("timing_summary", {}) if isinstance(process_debug, dict) else {},
             "last_final_button_candidate": (
                 process_debug.get("last_final_button_candidate", {}) if isinstance(process_debug, dict) else {}
             ),
-            "frames": frames_payload,
         }
 
     def _build_status_timing_summary(self, process_id: str | None) -> str:
@@ -2530,40 +2449,13 @@ class MainAppWindow(ctk.CTk):
             return None
         return match.group(1)
 
-    def _open_extension_test_browser_worker(self, slot_id: str) -> None:
-        try:
-            session = self._open_browser_with_extension_session(
-                keep_open=True,
-                extension_overlay=self._current_config.browser_extension_overlay,
-            )
-            session.page.goto("chrome://extensions", wait_until="load", timeout=30_000)
-            self._safe_after(0, lambda: self._finish_open_extension_test_browser(slot_id, session))
-        except Exception as exc:
-            self._safe_after(
-                0,
-                lambda error=exc, current_slot_id=slot_id: self._set_slot_status(
-                    current_slot_id,
-                    f"No se pudo abrir chrome://extensions con la extension: {error}",
-                    color=ERROR,
-                ),
-            )
-
-    def _finish_open_extension_test_browser(self, slot_id: str, session) -> None:
-        self.refresh_extension_status()
-        debug = session.get_last_extension_debug() or BrowserManager.get_latest_extension_debug() or {}
-        browser_channel = str(debug.get("browser_channel") or "chrome").strip() or "chrome"
-        worker_url = session.extension_service_worker_url or "sin service worker"
-        self._set_slot_status(
-            slot_id,
-            f"{browser_channel.title()} abierto en chrome://extensions. Service worker: {worker_url}",
-            color=SUCCESS if session.extension_loaded else ERROR,
-        )
-
     def _open_manual_browser_worker(self, slot_id: str, target_url: str) -> None:
         try:
-            session = self._open_browser_with_extension_session(
+            session = BrowserManager().open_clean_session(
                 keep_open=True,
-                extension_overlay=self._current_config.browser_extension_overlay,
+                # Lo abre el agente desde la interfaz: el vigilante no debe
+                # cerrarselo a los 15 minutos por parecer una corrida abandonada.
+                operator_owned=True,
             )
             session.page.goto(target_url, wait_until="load", timeout=30_000)
             self._safe_after(0, lambda: self._finish_open_manual_browser(slot_id, session, target_url))
@@ -2579,28 +2471,7 @@ class MainAppWindow(ctk.CTk):
 
     def _finish_open_manual_browser(self, slot_id: str, session, target_url: str) -> None:
         self.refresh_extension_status()
-        debug = session.get_last_extension_debug() or BrowserManager.get_latest_extension_debug() or {}
-        browser_channel = str(debug.get("browser_channel") or "chrome").strip() or "chrome"
-        worker_url = session.extension_service_worker_url or "sin service worker"
-        self._set_slot_status(
-            slot_id,
-            f"{browser_channel.title()} abierto en {target_url}. Service worker: {worker_url}",
-            color=SUCCESS,
-        )
-
-    @staticmethod
-    def _open_browser_with_extension_session(
-        *,
-        keep_open: bool,
-        extension_overlay: bool,
-    ):
-        return BrowserManager().open_extension_session(
-            keep_open=keep_open,
-            extension_overlay=extension_overlay,
-            # Lo abre el agente desde la interfaz: el vigilante no debe
-            # cerrarselo a los 15 minutos por parecer una corrida abandonada.
-            operator_owned=keep_open,
-        )
+        self._set_slot_status(slot_id, f"Chrome abierto en {target_url}.", color=SUCCESS)
 
     def _schedule_process_progress(self, slot_id: str, phase: str, message: str) -> None:
         def apply_progress() -> None:
@@ -2717,21 +2588,43 @@ class MainAppWindow(ctk.CTk):
     # cualquier lectura posterior caeria en el __getattr__ de Tk.
     _machine_tuning = None
 
+    def _background_jobs(self) -> list[str]:
+        """Lo que quedaria a medias si la app se cerrara ahora."""
+
+        trabajos = []
+        if getattr(self, "_video_upload_running", False):
+            trabajos.append("la subida de un video")
+        dialogo = getattr(self, "_admin_uploader_dialog", None)
+        with contextlib.suppress(Exception):
+            if dialogo is not None and dialogo.winfo_exists():
+                trabajos.extend(dialogo.running_jobs())
+        return trabajos
+
     def _handle_app_close(self, *, confirm: bool = True) -> None:
         if self._is_closing or self._close_prompt_open:
             return
         active = self._active_process_count()
-        # askyesno pumps the Tk event loop, so a second WM_DELETE while it is open
-        # would re-enter here and stack another dialog.
-        self._close_prompt_open = True
-        try:
-            confirmed = not (confirm and active > 0) or messagebox.askyesno(
-                "Cerrar aplicación",
+        trabajos = MainAppWindow._background_jobs(self)
+        mensaje = ""
+        if active > 0:
+            mensaje = (
                 f"Hay {active} proceso(s) en ejecución.\n\n"
                 "Al cerrar se les pedirá que se detengan y se esperará hasta "
                 f"{int(self.SHUTDOWN_GRACE_SECONDS)} s a que liberen la foto reservada, "
                 "borren sus archivos temporales y cierren el navegador.\n\n"
-                "¿Cerrar la aplicación?",
+            )
+        if trabajos:
+            mensaje += (
+                f"Todavía está en curso: {', '.join(trabajos)}.\n"
+                "Si cierras ahora se corta y puede quedar a medias.\n\n"
+            )
+        # askyesno pumps the Tk event loop, so a second WM_DELETE while it is open
+        # would re-enter here and stack another dialog.
+        self._close_prompt_open = True
+        try:
+            confirmed = not (confirm and mensaje) or messagebox.askyesno(
+                "Cerrar aplicación",
+                mensaje + "¿Cerrar la aplicación?",
                 parent=self,
                 default=messagebox.NO,
             )
@@ -2740,6 +2633,10 @@ class MainAppWindow(ctk.CTk):
         if not confirmed:
             return
         self._is_closing = True
+        temporizador = getattr(self, "_access_timer_id", None)
+        if temporizador is not None:
+            with contextlib.suppress(Exception):
+                self.after_cancel(temporizador)
         self._cleanup_owner_selfie_temp_files()
         # 1) no new runs, and the ones in flight are asked to stop.
         cancelled = 0
@@ -2913,8 +2810,6 @@ class MainAppWindow(ctk.CTk):
                 else "v1"
             ),
             keep_browser_open=source.get("keep_browser_open", "si") == "si",
-            enable_browser_extension=True,
-            browser_extension_overlay=source.get("browser_extension_overlay", "si") == "si",
             page_timeout_seconds=validate_positive_int(
                 int(source["page_timeout_seconds"]),
                 "page_timeout_seconds",
@@ -2938,12 +2833,15 @@ class MainAppWindow(ctk.CTk):
             ),
             hardware_signature=self._current_config.hardware_signature,
             hardware_profile=self._current_config.hardware_profile,
-            last_result_filter=(
-                "success_only"
-                if source.get("last_result_filter", "general") == "solo exitoso"
-                else source.get("last_result_filter", "general")
-            ),
+            # Ajustes ya no lo muestra: se conserva el valor guardado.
+            last_result_filter=self._current_config.last_result_filter,
             theme_mode=source["theme_mode"],
+            success_sound=clave_de_sonido(
+                source.get("success_sound", nombre_de_sonido(self._current_config.success_sound))
+            ),
+            success_sound_volume=normalizar_volumen(
+                source.get("success_sound_volume", self._current_config.success_sound_volume)
+            ),
         )
 
     @staticmethod
@@ -2960,7 +2858,7 @@ class MainAppWindow(ctk.CTk):
 
     @staticmethod
     def _flow_engine_label(flow_engine: str) -> str:
-        return "Extensión" if flow_engine == "extension" else "Tradicional"
+        return "Tradicional"
 
     @staticmethod
     def _manual_browser_target_url(page_name: str) -> str:

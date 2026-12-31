@@ -370,9 +370,41 @@ class AccessService:
             .eq("user_id", user_id)
             .gte("created_at", cutoff)
             .order("created_at", desc=True)
-            .limit(1)
+            .limit(self.BATCHES_TO_INSPECT)
         )
-        return dict(rows[0]) if rows else None
+        return self.batch_that_counts(rows)
+
+    BATCHES_TO_INSPECT = 10
+    _PROCESSING_MAX_AGE = timedelta(hours=3)
+
+    @classmethod
+    def batch_that_counts(cls, rows, now: datetime | None = None) -> dict | None:
+        """El lote mas reciente que cuenta (`rows` viene del mas nuevo al mas viejo).
+
+        Un 'failed' es un fallo tecnico, no un rechazo: no tapa un video
+        anterior vigente. Lo mismo un 'processing' de hace mas de 3 horas, que
+        es una subida que se corto. Un 'rejected' mas reciente si manda.
+        """
+
+        current = now or datetime.now(timezone.utc)
+        for row in rows:
+            status = str(row.get("status") or "").strip().lower()
+            if status == "failed":
+                continue
+            if status == "processing":
+                try:
+                    created_at = datetime.fromisoformat(
+                        str(row.get("created_at") or "").replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    created_at = None
+                if created_at is not None:
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    if current - created_at > cls._PROCESSING_MAX_AGE:
+                        continue
+            return dict(row)
+        return None
 
     @staticmethod
     def current_week_start(now: datetime | None = None) -> date:

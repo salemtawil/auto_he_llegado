@@ -109,10 +109,9 @@ def test_el_panel_de_diagnostico_muerto_no_vuelve_a_los_slots() -> None:
         "volvio a construirse un panel de 126 widgets que nunca se muestra"
     )
 
+    # El panel de estado de la extension se elimino junto con la extension.
     admin = (RAIZ / "ui" / "main_app" / "admin_dialogs.py").read_text(encoding="utf-8")
-    assert "ExtensionStatusPanel(" in admin and "extension_panel.grid(" in admin, (
-        "el panel de admin si debe existir y mostrarse"
-    )
+    assert "ExtensionStatusPanel" not in admin
 
 
 def test_no_hay_bucle_de_refresco_de_extension_de_1hz() -> None:

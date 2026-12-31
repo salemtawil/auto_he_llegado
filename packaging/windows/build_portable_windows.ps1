@@ -118,40 +118,6 @@ function Copy-PortableAssetFromInternal {
     Copy-Item -Path $source -Destination $target -Recurse -Force
 }
 
-function Test-UpdaterConfigIsPublicCandidate {
-    param([Parameter(Mandatory = $true)][string]$PathValue)
-    if (-not (Test-Path $PathValue)) {
-        return $false
-    }
-
-    $config = Get-Content $PathValue -Raw | ConvertFrom-Json
-    $owner = [string]$config.owner
-    $repo = [string]$config.repo
-    $branch = [string]$config.branch
-    if ([string]::IsNullOrWhiteSpace($owner) -or [string]::IsNullOrWhiteSpace($repo) -or [string]::IsNullOrWhiteSpace($branch)) {
-        return $false
-    }
-    if ($owner -eq "TU_USUARIO" -or $repo -eq "TU_REPO") {
-        return $false
-    }
-    return $true
-}
-
-function Write-PortableUpdaterConfig {
-    param(
-        [Parameter(Mandatory = $true)][string]$SourcePath,
-        [Parameter(Mandatory = $true)][string]$TargetPath
-    )
-
-    $config = Get-Content $SourcePath -Raw | ConvertFrom-Json
-    $config.app_entrypoints = @(
-        "AutoHeLlegado.exe",
-        "AutoHeLlegadoUploader.exe",
-        "AutoHeLlegadoDebugInspector.exe"
-    )
-    $config | ConvertTo-Json -Depth 10 | Set-Content -Path $TargetPath -Encoding UTF8
-}
-
 Push-Location $ProjectRoot
 try {
     Invoke-Step -Label "Validando .env interno" -Script {
@@ -166,10 +132,6 @@ try {
         Invoke-Python -Arguments @("-m", "py_compile", "app_main.py")
         Invoke-Python -Arguments @("-m", "py_compile", "app_uploader.py")
         Invoke-Python -Arguments @("-m", "py_compile", "app_debug_inspector.py")
-        Invoke-Python -Arguments @("-m", "py_compile", "app_update_helper.py")
-        Invoke-Python -Arguments @("-m", "py_compile", "updater\github_sync_updater.py")
-        Invoke-Python -Arguments @("-m", "py_compile", "updater\apply_update_helper.py")
-        Invoke-Python -Arguments @("-m", "py_compile", "updater\release_update_client.py")
         Invoke-Python -Arguments @("-m", "py_compile", "ui\main_app\window.py")
     }
 
@@ -215,8 +177,6 @@ try {
     }
 
     Invoke-Step -Label "Reflejando recursos requeridos al nivel raiz del portable" -Script {
-        Copy-PortableAssetFromInternal -RelativePath "browser_extension"
-        Copy-PortableAssetFromInternal -RelativePath "updater"
         Copy-PortableAssetFromInternal -RelativePath "sql"
 
         $envExampleInternal = Join-Path $PortableRoot "_internal\.env.example"
@@ -226,30 +186,10 @@ try {
         Copy-Item -Path $EnvPath -Destination (Join-Path $PortableRoot ".env") -Force
     }
 
-    Invoke-Step -Label "Preparando archivos publicos del updater" -Script {
-        $updaterTargetDir = Join-Path $PortableRoot "updater"
-        Ensure-Directory -PathValue $updaterTargetDir
-
-        $exampleSource = Join-Path $ProjectRoot "updater\updater_config.example.json"
-        $exampleTarget = Join-Path $updaterTargetDir "updater_config.example.json"
-        Write-PortableUpdaterConfig -SourcePath $exampleSource -TargetPath $exampleTarget
-
-        $publicConfigSource = Join-Path $ProjectRoot "updater\updater_config.json"
-        if (Test-UpdaterConfigIsPublicCandidate -PathValue $publicConfigSource) {
-            $publicConfigTarget = Join-Path $updaterTargetDir "updater_config.json"
-            Write-PortableUpdaterConfig -SourcePath $publicConfigSource -TargetPath $publicConfigTarget
-        }
-    }
-
     Invoke-Step -Label "Validando contenido del portable" -Script {
         Assert-PathExists -PathValue (Join-Path $PortableRoot "AutoHeLlegado.exe") -Message "Falta dist\AutoHeLlegado\AutoHeLlegado.exe"
         Assert-PathExists -PathValue (Join-Path $PortableRoot "AutoHeLlegadoUploader.exe") -Message "Falta dist\AutoHeLlegado\AutoHeLlegadoUploader.exe"
         Assert-PathExists -PathValue (Join-Path $PortableRoot "AutoHeLlegadoDebugInspector.exe") -Message "Falta dist\AutoHeLlegado\AutoHeLlegadoDebugInspector.exe"
-        Assert-PathExists -PathValue (Join-Path $PortableRoot "AutoHeLlegadoUpdateHelper.exe") -Message "Falta dist\AutoHeLlegado\AutoHeLlegadoUpdateHelper.exe"
-        Assert-PathExists -PathValue (Join-Path $PortableRoot "updater\github_sync_updater.py") -Message "Falta dist\AutoHeLlegado\updater\github_sync_updater.py"
-        Assert-PathExists -PathValue (Join-Path $PortableRoot "updater\apply_update_helper.py") -Message "Falta dist\AutoHeLlegado\updater\apply_update_helper.py"
-        Assert-PathExists -PathValue (Join-Path $PortableRoot "updater\launchers\ActualizarApp.bat") -Message "Falta dist\AutoHeLlegado\updater\launchers\ActualizarApp.bat"
-        Assert-PathExists -PathValue (Join-Path $PortableRoot "browser_extension") -Message "Falta dist\AutoHeLlegado\browser_extension\"
         Assert-PathExists -PathValue (Join-Path $PortableRoot "logs") -Message "Falta dist\AutoHeLlegado\logs\"
         Assert-PathExists -PathValue (Join-Path $PortableRoot "updates") -Message "Falta dist\AutoHeLlegado\updates\"
     }

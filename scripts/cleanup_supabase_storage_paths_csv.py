@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CONFIRMATION = "DELETE_CSV_PATHS"
 ENV_FILE = PROJECT_ROOT / ".env"
 MAX_REMOVE_SIZE = 1000
 
@@ -25,7 +26,13 @@ def _parse_args() -> argparse.Namespace:
         description="Delete Supabase Storage paths listed in a CSV exported from SQL Editor."
     )
     parser.add_argument("csv_path", help="CSV with bucket_name and storage_path columns.")
-    parser.add_argument("--dry-run", action="store_true", help="Preview without deleting.")
+    parser.add_argument("--apply", action="store_true", help="Actually delete Storage objects.")
+    parser.add_argument("--confirm", default="", help=f"Required with --apply: {CONFIRMATION}")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Kept for compatibility: dry run is already the default.",
+    )
     parser.add_argument("--sleep", type=float, default=0.2, help="Seconds to wait between remove calls.")
     return parser.parse_args()
 
@@ -93,6 +100,9 @@ def _read_paths(csv_path: Path) -> dict[str, list[str]]:
 def main() -> int:
     load_dotenv(ENV_FILE, override=False)
     args = _parse_args()
+    if args.apply and args.confirm != CONFIRMATION:
+        print(f"ERROR: Para aplicar debes usar --confirm {CONFIRMATION}", file=sys.stderr)
+        return 2
     csv_path = Path(args.csv_path).expanduser()
     if not csv_path.exists():
         print(f"ERROR: No existe el CSV: {csv_path}", file=sys.stderr)
@@ -118,8 +128,8 @@ def main() -> int:
         print(f"  - {bucket_name}: {len(paths)}")
     if total_paths <= 0:
         return 0
-    if args.dry_run:
-        print("Dry-run activo: no se borro nada.")
+    if not args.apply:
+        print(f"No se borro nada. Para aplicar: --apply --confirm {CONFIRMATION}")
         return 0
 
     try:

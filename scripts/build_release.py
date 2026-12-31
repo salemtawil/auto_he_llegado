@@ -109,7 +109,7 @@ def _copy_env_files() -> None:
 
 
 def _copy_runtime_resources() -> None:
-    for folder_name in ("browser_extension", "sql", "updater"):
+    for folder_name in ("sql",):
         source = PROJECT_ROOT / folder_name
         target = WINDOWS_RELEASE_DIR / folder_name
         if target.exists():

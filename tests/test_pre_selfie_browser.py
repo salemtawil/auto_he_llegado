@@ -15,6 +15,11 @@ def browser():
             instance = playwright.chromium.launch(headless=True, channel="chrome")
         except Error:
             pytest.skip("Local Chrome is required for the verification browser regression")
+        # El primer caso pagaba el arranque en frio de Chrome (100-200 ms) y lo
+        # contaba como lentitud del sitio.
+        calentamiento = instance.new_context()
+        calentamiento.new_page().set_content("<iframe srcdoc='<button>x</button>'></iframe>")
+        calentamiento.close()
         yield instance
         instance.close()
 

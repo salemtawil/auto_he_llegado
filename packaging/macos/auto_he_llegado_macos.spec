@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 
@@ -39,6 +40,20 @@ for package_name in packages_to_collect:
     datas += package_datas
     binaries += package_binaries
     hiddenimports += package_hiddenimports
+
+# mediapipe no existe para Mac Intel; sin el, el filtro de ojos se salta.
+if importlib.util.find_spec("mediapipe") is not None:
+    package_datas, package_binaries, package_hiddenimports = collect_all("mediapipe")
+    datas += package_datas
+    binaries += package_binaries
+    hiddenimports += package_hiddenimports
+
+# Modelo del filtro de ojos cerrados (services/video_frame_extractor.py).
+datas.append((str(PROJECT_ROOT / "assets" / "models" / "face_landmarker.task"), "assets/models"))
+# Sonidos de exito: el predeterminado y, si existe, el personalizado (que
+# no esta en git: ver ui/shared/sonido.py).
+for sonido in sorted((PROJECT_ROOT / "assets" / "sounds").glob("*.wav")):
+    datas.append((str(sonido), "assets/sounds"))
 
 analysis = Analysis(
     [str(PROJECT_ROOT / "app_main.py")],

@@ -292,8 +292,6 @@ class LocalConfig(DomainModel):
     # proceso aunque se cierre la ventana, asi que como valor de fabrica
     # garantizaba que cada agente acumulase navegadores hasta quedarse sin RAM.
     keep_browser_open: bool = False
-    enable_browser_extension: bool = True
-    browser_extension_overlay: bool = True
     page_timeout_seconds: int = 180
     action_timeout_seconds: int = 180
     paripe_block_wait_seconds: int = 300
@@ -321,6 +319,10 @@ class LocalConfig(DomainModel):
     hardware_profile: str = ""
     last_result_filter: str = "general"
     theme_mode: str = "light"
+    # Sonido al terminar bien un proceso. Claves en ui/shared/sonido.py.
+    success_sound: str = "exitosocha"
+    # Volumen de ese sonido, de 0 (mudo) a 100.
+    success_sound_volume: int = 100
 
 
 class ProcessExecutionRequest(DomainModel):

@@ -66,7 +66,7 @@ def test_marcar_y_desmarcar_no_reconstruye_las_tarjetas() -> None:
 
 def test_aprobar_no_pide_el_bucket_dentro_del_bucle() -> None:
     cuerpo = _cuerpo(SERVICIO.read_text(encoding="utf-8"), "def approve_candidates(")
-    bucle = cuerpo.split("for candidate in pending_candidates:")[1]
+    bucle = cuerpo.split("for tanda in self._chunks(")[1]
 
     assert "self._active_bucket()" not in bucle, (
         "_active_bucket() hace un RPC: dentro del bucle son 2 peticiones por foto"
@@ -85,6 +85,6 @@ def test_aprobar_una_sola_foto_tampoco_repite_el_rpc() -> None:
 
 def test_el_borrado_masivo_no_pide_el_bucket_por_trozo() -> None:
     cuerpo = _cuerpo(SERVICIO.read_text(encoding="utf-8"), "def reject_candidates(")
-    bucle = cuerpo.split("for chunk in self._chunks(")[1]
+    bucle = cuerpo.split("for tanda in self._chunks(")[1]
 
     assert "self._active_bucket()" not in bucle

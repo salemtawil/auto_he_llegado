@@ -35,7 +35,8 @@ _JS_PUEDE_HABER_BOTON_FINAL = """
     const base = (value) =>
         (value || "")
             .normalize("NFKD")
-            .replace(/[\\u0300-\\u036f]/g, "");
+            .replace(/[\\u0300-\\u036f]/g, "")
+            .replace(/[\\u2018\\u2019\\u02bc]/g, "'");
     const compacta = (value) =>
         value.replace(/\\s+/g, " ").trim().toLowerCase();
     const soloAscii = (value) =>
@@ -157,7 +158,8 @@ class ParipeSiteV2(AutomationV2Mixin, ParipeSite):
             llego_a_tiempo = preparation.ready_event.wait(
                 timeout=self.BACKGROUND_PHOTO_WAIT_TIMEOUT_S
             )
-            if not llego_a_tiempo:
+            # Abandonada: el hilo libera lo que reserve. Si acaba de entregar, se usa.
+            if not llego_a_tiempo and self._abandonar_preparacion(preparation):
                 self._record_timeline_event(
                     "photo_future_wait_timeout",
                     process_id=process_id,
@@ -176,8 +178,6 @@ class ParipeSiteV2(AutomationV2Mixin, ParipeSite):
                         f"{self.BACKGROUND_PHOTO_WAIT_TIMEOUT_S:.0f}s: reservando directamente."
                     ),
                 )
-                with suppress(Exception):
-                    preparation.consumed = True
                 reserved_photo = self._photo_service.reserve_photo(process_id=process_id)
                 return reserved_photo, False
 

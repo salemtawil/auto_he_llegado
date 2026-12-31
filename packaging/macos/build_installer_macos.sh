@@ -211,35 +211,6 @@ if rewrites:
 PY
 }
 
-write_installed_updater_config() {
-  local source_path="$1"
-  local target_path="$2"
-  "$PYTHON" - "$source_path" "$target_path" <<'PY'
-from __future__ import annotations
-
-import json
-import sys
-from pathlib import Path
-
-source = Path(sys.argv[1])
-target = Path(sys.argv[2])
-payload = json.loads(source.read_text(encoding="utf-8-sig"))
-payload["install_dir"] = "~/Library/Application Support/AutoHeLlegado"
-payload["app_entrypoints"] = ["AutoHeLlegado.app"]
-payload["protected_paths"] = sorted(
-    set(payload.get("protected_paths") or [])
-    | {
-        ".env",
-        "local_data/",
-        "logs/",
-        "exports/",
-        "updates/",
-    }
-)
-target.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
-PY
-}
-
 write_postinstall_script() {
   local target_path="$1"
   cat > "$target_path" <<'SH'
@@ -302,10 +273,8 @@ copy_dir() {
   fi
 }
 
-copy_dir "browser_extension"
 copy_dir "config"
 copy_dir "sql"
-copy_dir "updater"
 
 if [ -f "$PAYLOAD_ROOT/.env.example" ]; then
   /bin/cp "$PAYLOAD_ROOT/.env.example" "$SUPPORT_DIR/.env.example"
@@ -340,7 +309,6 @@ fi
 if [ -f "$SUPPORT_DIR/.env.backup" ]; then
   /bin/chmod 600 "$SUPPORT_DIR/.env.backup"
 fi
-/bin/chmod +x "$SUPPORT_DIR/updater/launchers/ActualizarApp.command" 2>/dev/null || true
 /bin/rm -rf "$SUPPORT_DIR/ms-playwright"
 /usr/bin/xattr -dr com.apple.quarantine "$APP_TARGET" 2>/dev/null || true
 
@@ -387,9 +355,6 @@ run_step "Compilando archivos Python clave" env \
   "$PYTHON" -m py_compile \
   app_main.py \
   config/paths.py \
-  updater/github_sync_updater.py \
-  updater/apply_update_helper.py \
-  updater/release_update_client.py \
   ui/main_app/window.py \
   automation/browser_manager.py
 
@@ -419,9 +384,7 @@ APP_STAGE_PATH="$APP_STAGE_ROOT/AutoHeLlegado.app"
 run_step "Preparando payload del instalador" mkdir -p "$APP_STAGE_ROOT" "$PAYLOAD_ROOT" "$PKG_SCRIPTS"
 cp -R "$APP_OUTPUT" "$APP_STAGE_PATH"
 
-copy_tree "$PROJECT_ROOT/browser_extension" "$PAYLOAD_ROOT/browser_extension"
 copy_tree "$PROJECT_ROOT/sql" "$PAYLOAD_ROOT/sql"
-copy_tree "$PROJECT_ROOT/updater" "$PAYLOAD_ROOT/updater"
 
 if [ -f "$PROJECT_ROOT/.env.example" ]; then
   cp "$PROJECT_ROOT/.env.example" "$PAYLOAD_ROOT/.env.example"
@@ -429,16 +392,6 @@ fi
 
 cp "$PROJECT_ROOT/.env" "$PAYLOAD_ROOT/.env"
 copy_private_drive_config "$PAYLOAD_ROOT/.env" "$PAYLOAD_ROOT"
-
-write_installed_updater_config \
-  "$PROJECT_ROOT/updater/updater_config.example.json" \
-  "$PAYLOAD_ROOT/updater/updater_config.example.json"
-
-if [ -f "$PROJECT_ROOT/updater/updater_config.json" ]; then
-  write_installed_updater_config \
-    "$PROJECT_ROOT/updater/updater_config.json" \
-    "$PAYLOAD_ROOT/updater/updater_config.json"
-fi
 
 write_postinstall_script "$PKG_SCRIPTS/postinstall"
 run_step "Validando script de instalacion" /bin/bash -n "$PKG_SCRIPTS/postinstall"
@@ -449,10 +402,6 @@ fi
 run_step "Verificando firma de la app" codesign --verify --deep --strict "$APP_STAGE_PATH"
 
 run_step "Validando payload" test -d "$APP_STAGE_PATH"
-assert_path_exists "$PAYLOAD_ROOT/browser_extension/manifest.json" "Falta browser_extension/manifest.json."
-assert_path_exists "$PAYLOAD_ROOT/updater/github_sync_updater.py" "Falta updater/github_sync_updater.py."
-assert_path_exists "$PAYLOAD_ROOT/updater/apply_update_helper.py" "Falta updater/apply_update_helper.py."
-assert_path_exists "$PAYLOAD_ROOT/updater/release_update_client.py" "Falta updater/release_update_client.py."
 
 run_step "Generando update zip para GitHub" bash -c '
   set -euo pipefail

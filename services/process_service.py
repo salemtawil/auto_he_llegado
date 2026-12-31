@@ -1084,10 +1084,6 @@ class ProcessService:
 
     @staticmethod
     def _resolve_execution_mode(request_mode: str, config_mode: str) -> str:
-        normalized_request = (request_mode or "").strip().lower()
-        if normalized_request in {"traditional", "extension"}:
-            return normalized_request
-        normalized_config = (config_mode or "").strip().lower()
-        if normalized_config in {"traditional", "extension"}:
-            return normalized_config
+        # Solo queda el motor tradicional; un "extension" guardado en una
+        # configuracion vieja se corre igual con el tradicional.
         return "traditional"

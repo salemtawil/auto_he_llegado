@@ -1,4 +1,4 @@
-"""La revision de fotos esta deshabilitada (2026-10-13).
+"""La revision de fotos se apago el 2026-10-13 y se reactivo el 2026-11-20.
 
 Decision del responsable del proyecto, "por el momento". El pool se alimenta
 mientras tanto con el cargador masivo de JPG, que sigue ACTIVO.
@@ -20,8 +20,13 @@ RAIZ = Path(__file__).resolve().parents[1]
 ADMIN = RAIZ / "ui" / "main_app" / "admin_dialogs.py"
 
 
-def test_el_interruptor_esta_apagado() -> None:
-    assert features.PHOTO_REVIEW_ENABLED is False
+def test_el_interruptor_esta_encendido() -> None:
+    """Reactivada 2026-11-20: ahi llegan las fotos dudosas de los videos."""
+
+    assert features.PHOTO_REVIEW_ENABLED is True
+
+
+def test_el_aviso_de_apagado_sigue_listo_por_si_se_vuelve_a_apagar() -> None:
     mensaje = features.PHOTO_REVIEW_DISABLED_MESSAGE.lower()
     # El aviso debe explicar que pasa con los videos que ya se suben.
     assert "candidatos" in mensaje
